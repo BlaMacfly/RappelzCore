@@ -454,6 +454,7 @@ impl Session {
             }
             self.ctx.world.lock().unwrap().taming_card_gone(card);
             self.in_game.as_mut().unwrap().pets.retain(|p| p.card != card);
+            self.in_game.as_mut().unwrap().creature_progress.remove(&card);
             self.send(&game::Handle::<{ gid::TS_SC_REMOVE_SUMMON_INFO }>(ITEM_HANDLE_BASE + card));
         }
         for (card, entry) in missing {
@@ -475,9 +476,12 @@ impl Session {
                     pet
                 }
             };
+            self.load_creature_progress(card).await?;
             self.send_pet(&pet);
+            self.send_creature_skills(card, None);
             self.in_game.as_mut().unwrap().pets.push(pet);
-            // L'inventaire de connexion part avant les fiches : la carte reprend son `summon_code`.
+            // L'inventaire de connexion part avant les fiches : la carte reprend son `summon_code` et
+            // ses niveaux de stade (socket[1..3], relus seulement si la fiche 301 existe).
             if let Some(item) = self.in_game.as_ref().unwrap().items.iter().find(|i| i.guid == card).cloned() {
                 let info = self.item_info(&item);
                 self.send(&game::ScInventory { items: vec![info] });
@@ -503,6 +507,7 @@ impl Session {
         // Nom du paquet : 18 caractères utiles (char[19]).
         let pet = Pet { card, entry, level: 1, exp: 0, name: name.chars().take(18).collect(), slot: NOT_IN_FORMATION };
         pets::insert(&ctx.chars, owner, &pet).await?;
+        self.in_game.as_mut().unwrap().creature_progress.insert(card, Default::default());
         self.send_pet(&pet);
         self.in_game.as_mut().unwrap().pets.push(pet);
         let info = self.item_info(&item);
@@ -510,8 +515,9 @@ impl Session {
         Ok(())
     }
 
-    /// EXP de la créature invoquée, sauvegardée avant d'être annoncée (comme celle du joueur).
-    pub(crate) async fn summon_reward(&mut self, card: u32, monster_exp: i64) -> Result<()> {
+    /// EXP et JP de la créature invoquée, sauvegardés avant d'être annoncés (comme ceux du joueur). Les
+    /// JP suivent le même taux que l'EXP et continuent au niveau maximal [D].
+    pub(crate) async fn summon_reward(&mut self, card: u32, monster_exp: i64, monster_jp: i64) -> Result<()> {
         let ctx = self.ctx.clone();
         let Some(book) = &ctx.data.progression else { return Ok(()) };
         let Some(g) = &self.in_game else { return Ok(()) };
@@ -521,22 +527,32 @@ impl Session {
         // Au niveau maximal de son stade, elle ne gagne plus rien (texte 1141).
         let cap = book.summon_exp_cap(max).min(i64::from(u32::MAX));
         let exp = (i64::from(pet.exp) + gain.max(0)).min(cap.max(i64::from(pet.exp)));
-        if exp == i64::from(pet.exp) {
+        let jp_gain = (monster_jp as f64 * f64::from(ctx.settings.summon_exp_rate)).round().max(0.0) as i64;
+        if exp == i64::from(pet.exp) && jp_gain == 0 {
             return Ok(());
         }
         let level = book.summon_level(exp, max).max(pet.level);
-        pets::save_progress(&ctx.chars, card, level, exp as u32).await?;
-        let p = self.in_game.as_mut().unwrap().pets.iter_mut().find(|p| p.card == card).unwrap();
+        let mut progress = self.creature_progress(card);
+        progress.set_jp(progress.jp().saturating_add(jp_gain));
+        pets::save_progress(&ctx.chars, card, level, exp as u32, &progress).await?;
+        let jp = progress.jp();
+        let g = self.in_game.as_mut().unwrap();
+        g.creature_progress.insert(card, progress);
+        let p = g.pets.iter_mut().find(|p| p.card == card).unwrap();
         (p.exp, p.level) = (exp as u32, level);
         let handle = summon_handle(card);
-        self.send(&game::ScExpUpdate { handle, exp, jp: 0 });
+        self.send(&game::ScExpUpdate { handle, exp, jp });
+        if level != pet.level {
+            // Niveau du stade courant : socket de la carte.
+            self.resend_card(card);
+        }
         let mut w = ctx.world.lock().unwrap();
         let resend = w.now() + 250;
         if let Some(s) = w.summons.get_mut(&handle) {
             s.vitals_again = Some(resend);
         }
         let master = self.in_game.as_ref().unwrap().handle;
-        w.notify(master, &format!("{} : +{} EXP.", pet.name, exp - i64::from(pet.exp)));
+        w.notify(master, &format!("{} : +{} EXP, +{jp_gain} JP.", pet.name, exp - i64::from(pet.exp)));
         if level != pet.level {
             w.summon_level_up(master, handle, level);
             w.notify(master, &format!("{} atteint le niveau {level} !", pet.name));
@@ -557,7 +573,7 @@ impl Session {
             sp: 0,
         });
         self.send(&game::ScLevelUpdate { handle, level: i32::from(pet.level), job_level: 0 });
-        self.send(&game::ScExpUpdate { handle, exp: i64::from(pet.exp), jp: 0 });
+        self.send(&game::ScExpUpdate { handle, exp: i64::from(pet.exp), jp: self.creature_progress(pet.card).jp() });
         let (hp, mp) = (max_hp_for(level), max_mp_for(level));
         self.send(&game::ScHpMp { handle, hp, max_hp: hp, mp, max_mp: mp, ..Default::default() });
     }

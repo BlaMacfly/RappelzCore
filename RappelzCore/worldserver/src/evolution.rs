@@ -127,8 +127,14 @@ impl Session {
         } else {
             pet.name.clone()
         };
-        pets::evolve(&ctx.chars, pet.card, new.id, &name).await?;
+        // Niveau atteint au stade quitté : onglet de l'ancienne forme (socket de la carte).
+        let mut progress = self.creature_progress(pet.card);
+        if (1..=2).contains(&old.form) {
+            progress.set_stage_level(old.form, pet.level);
+        }
+        pets::evolve(&ctx.chars, pet.card, new.id, &name, &progress).await?;
         let g = self.in_game.as_mut().unwrap();
+        g.creature_progress.insert(pet.card, progress);
         let p = g.pets.iter_mut().find(|p| p.card == pet.card).unwrap();
         (p.entry, p.name) = (new.id, name.clone());
         let p = p.clone();

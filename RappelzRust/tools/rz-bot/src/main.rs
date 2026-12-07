@@ -113,6 +113,13 @@ struct Cli {
     /// client), puis se déplace une fois monté. Descendre : `--late /unmount_creature`.
     #[arg(long)]
     mount: bool,
+    /// Fait apprendre ces compétences à la créature choisie (--summon-code, sinon la première) avec ses
+    /// JP : TS_CS_LEARN_SKILL (402) avec son handle, au niveau suivant, une requête après l'autre.
+    #[arg(long = "creature-learn")]
+    creature_learn: Vec<i32>,
+    /// Demande la liste du dos de la carte choisie (TS_CS_SUMMON_CARD_SKILL_LIST 452 → 451).
+    #[arg(long)]
+    card_skills: bool,
     /// Jette au sol le premier objet du sac (TS_CS_DROP_ITEM).
     #[arg(long)]
     drop: bool,
@@ -333,6 +340,10 @@ async fn main() -> Result<()> {
     let mut bag_by_code = std::collections::HashMap::<i64, u32>::new();
     let mut rename_asked = false;
     let mut mount_asked = false;
+    // Compétences de créature : niveaux connus (créature → compétence → niveau), file d'apprentissage.
+    let mut creature_levels = std::collections::HashMap::<u32, std::collections::HashMap<i32, u8>>::new();
+    let mut learn_queue: std::collections::VecDeque<i32> = cli.creature_learn.iter().copied().collect();
+    let mut learner = None::<u32>;
     let mut summoning = false;
     let skill = |skill_id: u16, caster: u32, target: u32| game::CsSkill { skill_id, caster, target, x: 0.0, y: 0.0, z: 0.0, layer: 0, skill_level: 1 };
     // Échange : partenaire, verrous et confirmations vus.
@@ -444,6 +455,14 @@ async fn main() -> Result<()> {
                 let a = game::ScAddSummonInfo::from_packet(&p)?;
                 tracing::info!("[invocation] fiche : carte {} → créature {} « {} » niveau {}", a.card_handle, a.code, a.name, a.level);
                 card_of.insert(a.summon_handle, a.card_handle);
+                let chosen = cli.summon_code.map_or(card_of.len() == 1, |c| c == a.code);
+                if chosen && learner.is_none() && (!learn_queue.is_empty() || cli.card_skills) {
+                    learner = Some(a.summon_handle);
+                    if cli.card_skills {
+                        tracing::info!("[compétences créature] dos de la carte {} demandé (452)", a.card_handle);
+                        w.send(&game::Handle::<{ gid::TS_CS_SUMMON_CARD_SKILL_LIST }>(a.card_handle)).await?;
+                    }
+                }
                 let wanted = match cli.summon_code {
                     Some(code) => code == a.code && !summoning,
                     None => card_of.len() == 1,
@@ -586,6 +605,14 @@ async fn main() -> Result<()> {
             id::TS_SC_RESULT => {
                 let r = msg::ScResult::from_packet(&p)?;
                 tracing::info!("[résultat] requête {} → {} (valeur {})", r.request, r.result, r.value);
+                // Apprentissage refusé : on passe à la compétence suivante de la file.
+                if r.request == gid::TS_CS_LEARN_SKILL && r.result != 0 {
+                    if let (Some(h), Some(id)) = (learner, learn_queue.pop_front()) {
+                        let level = creature_levels.get(&h).and_then(|k| k.get(&id)).copied().unwrap_or(0) + 1;
+                        tracing::info!("[compétences créature] apprentissage {id} niveau {level} pour {h}");
+                        w.send(&game::CsLearnSkill { target: h, skill_id: id, base_random_skill_id: 0, skill_level: i16::from(level) }).await?;
+                    }
+                }
             }
             id::TS_SC_LEAVE => tracing::info!("[monde] départ de {}", msg::ScLeave::from_packet(&p)?.handle),
             gid::TS_TRADE => {
@@ -682,6 +709,9 @@ async fn main() -> Result<()> {
             id::TS_TIMESYNC => {}
             gid::TS_SC_INVENTORY => {
                 for it in game::ScInventory::from_packet(&p)?.items {
+                    if it.summon_code != 0 && it.socket != [0; 4] {
+                        tracing::info!("[inventaire] carte {} : niveaux de stade {:?}", it.handle, &it.socket[1..]);
+                    }
                     tracing::info!(
                         "[inventaire] objet {} (code {}, ×{}, position {}, créature {})",
                         it.handle,
@@ -740,7 +770,33 @@ async fn main() -> Result<()> {
             }
             gid::TS_SC_EXP_UPDATE => {
                 let e = game::ScExpUpdate::from_packet(&p)?;
-                tracing::info!("[exp] {} EXP, {} JP", e.exp, e.jp);
+                if card_of.contains_key(&e.handle) {
+                    tracing::info!("[exp] créature {} : {} EXP, {} JP", e.handle, e.exp, e.jp);
+                } else {
+                    tracing::info!("[exp] {} EXP, {} JP", e.exp, e.jp);
+                }
+            }
+            gid::TS_SC_SKILL_LIST => {
+                let l = game::ScSkillList::from_packet(&p)?;
+                if card_of.contains_key(&l.target) {
+                    let list: Vec<(i32, u8)> = l.skills.iter().map(|s| (s.skill_id, s.current_skill_level)).collect();
+                    tracing::info!("[compétences créature] {} (type {}) : {list:?}", l.target, l.modification_type);
+                    let known = creature_levels.entry(l.target).or_default();
+                    if l.modification_type == 1 {
+                        known.clear();
+                    }
+                    known.extend(list);
+                    if Some(l.target) == learner {
+                        if let Some(id) = learn_queue.pop_front() {
+                            let level = known.get(&id).copied().unwrap_or(0) + 1;
+                            tracing::info!("[compétences créature] apprentissage {id} niveau {level} pour {}", l.target);
+                            w.send(&game::CsLearnSkill { target: l.target, skill_id: id, base_random_skill_id: 0, skill_level: i16::from(level) }).await?;
+                        }
+                    }
+                }
+            }
+            gid::TS_SC_SKILL_LEVEL_LIST => {
+                tracing::info!("[compétences créature] dos de la carte (451) : {:?}", game::ScSkillLevelList::from_packet(&p)?.skills);
             }
             gid::TS_SC_LEVEL_UPDATE => {
                 tracing::info!("[niveau] {}", game::ScLevelUpdate::from_packet(&p)?.level)

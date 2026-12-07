@@ -60,6 +60,8 @@ pub mod id {
     pub const TS_SC_TAMING_INFO: u16 = 310;
     pub const TS_SC_MOUNT_SUMMON: u16 = 320;
     pub const TS_SC_UNMOUNT_SUMMON: u16 = 321;
+    pub const TS_SC_SKILL_LEVEL_LIST: u16 = 451;
+    pub const TS_CS_SUMMON_CARD_SKILL_LIST: u16 = 452;
     pub const TS_SC_SHOW_SUMMON_NAME_CHANGE: u16 = 322;
     pub const TS_CS_CHANGE_SUMMON_NAME: u16 = 323;
     pub const TS_CS_GET_SUMMON_SETUP_INFO: u16 = 324;
@@ -1328,6 +1330,31 @@ impl Message for ScUnmountSummon {
     }
 }
 
+/// TS_CS_SUMMON_CARD_SKILL_LIST (452), 11 octets [O] : `+7 u32 card_handle`, envoyé par le bouton
+/// « button_flip » de la fiche de carte (FUN_0075cdd0 → FUN_006d0940). Réponse : 451.
+pub type CsSummonCardSkillList = Handle<{ id::TS_CS_SUMMON_CARD_SKILL_LIST }>;
+
+/// TS_SC_SKILL_LEVEL_LIST (451), `9 + 5·n` [O] : `+7 u16 n`, puis n × {i32 skill_id, u8 niveau}, sans
+/// handle. Kind 0xb2 : remplit le dos de la carte (SUICreatureCardBackWnd, FUN_0075c790).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScSkillLevelList {
+    pub skills: Vec<(i32, u8)>,
+}
+
+impl Message for ScSkillLevelList {
+    const ID: u16 = id::TS_SC_SKILL_LEVEL_LIST;
+    fn write(&self, w: &mut Writer) {
+        w.u16(self.skills.len() as u16);
+        for (id, level) in &self.skills {
+            w.i32(*id).u8(*level);
+        }
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        let n = r.u16()?;
+        Ok(Self { skills: (0..n).map(|_| Ok((r.i32()?, r.u8()?))).collect::<Result<_>>()? })
+    }
+}
+
 /// TS_CS_CHANGE_SUMMON_NAME (323), 26 octets [O] : `+7 char[19] name`, sans handle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsChangeSummonName(pub String);
@@ -1977,6 +2004,11 @@ mod tests {
         let bytes = m.to_packet().to_bytes();
         assert_eq!((&bytes[0x0b..0x0f], &bytes[0x0f..0x13], bytes[0x17]), (&0x3000_0003u32.to_le_bytes()[..], &8330f32.to_le_bytes()[..], 1));
         let u = ScUnmountSummon { handle: 7, summon_handle: 0x3000_0003, flag: 0 };
+        assert_eq!(size_of(&Handle::<{ id::TS_CS_SUMMON_CARD_SKILL_LIST }>(0x6000_0001)), 11);
+        let l = ScSkillLevelList { skills: vec![(40002, 3), (44001, 1)] };
+        assert_eq!(size_of(&l), 9 + 5 * 2);
+        roundtrip(&l);
+        assert_eq!(&l.to_packet().to_bytes()[7..14], &[2, 0, 0x42, 0x9c, 0, 0, 3]);
         assert_eq!(size_of(&u), 16);
         roundtrip(&u);
         assert_eq!(size_of(&CsGetSummonSetupInfo(1)), 8);

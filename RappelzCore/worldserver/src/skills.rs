@@ -190,7 +190,7 @@ impl Session {
         self.send_learned_skills();
         true
     }
-    fn learning_result(&mut self, success: bool, message: &str) {
+    pub(crate) fn learning_result(&mut self, success: bool, message: &str) {
         self.send(&msg::ScResult {
             request: game::id::TS_CS_LEARN_SKILL,
             result: if success {
@@ -209,6 +209,9 @@ impl Session {
         let Some(g) = &self.in_game else {
             return Ok(());
         };
+        if request.target != g.handle && g.pets.iter().any(|p| crate::summons::summon_handle(p.card) == request.target) {
+            return self.learn_creature_skill(request).await;
+        }
         let active = {
             let world = self.ctx.world.lock().unwrap();
             !world.casts.contains_key(&g.handle) && world.players.get(&g.handle).is_some_and(|p| {

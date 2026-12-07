@@ -54,6 +54,14 @@ pub struct LearningOffer {
     pub passive: bool,
     pub status: LearnStatus,
 }
+/// Un stade d'une créature pour l'apprentissage : arbre de la forme et niveau atteint dans ce stade.
+/// Le client filtre les lignes par `job_lv` ≤ niveau du stade (FUN_0076a100) [O].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatureStage {
+    pub tree: i32,
+    pub level: u16,
+}
+
 #[derive(Default)]
 pub struct SkillBook {
     definitions: HashMap<u32, SkillDefinition>,
@@ -162,6 +170,100 @@ impl SkillBook {
         learned: &BTreeMap<u32, u8>,
         skill: u32,
     ) -> LearningOffer {
+        let rules = self
+            .jobs
+            .get(&job)
+            .and_then(|tree| self.rules.get(tree))
+            .and_then(|tree| tree.get(&skill))
+            .map(|r| r.iter().collect::<Vec<_>>())
+            .unwrap_or_default();
+        self.quote(
+            skill,
+            jp,
+            learned,
+            rules,
+            |rule| rule.group == 0 && rule.enhance_min <= 0 && rule.enhance_max >= 0,
+            |rule| {
+                if u16::from(player_level) < rule.player_level {
+                    Some(LearnStatus::PlayerLevel)
+                } else if job_level < i32::from(rule.job_level) {
+                    Some(LearnStatus::JobLevel)
+                } else {
+                    None
+                }
+            },
+        )
+    }
+
+    /// Offre d'apprentissage pour une créature (TS_CS_LEARN_SKILL avec son handle). Règles du client
+    /// (FUN_0076a100 / FUN_0076a900) : lignes des arbres de toutes ses formes, `job_lv` ≤ niveau du stade
+    /// de la ligne, `cenhance_min` ≤ amélioration de la carte ≤ `cenhance_max`, prérequis, coût =
+    /// `jp_L` de db_skill × `jp_ratio` ; la colonne `lv` n'est pas lue. Statut `JobLevel` = niveau de
+    /// la créature insuffisant ; `Prerequisite` couvre aussi une carte pas assez améliorée.
+    pub fn creature_offer(
+        &self,
+        stages: &[CreatureStage],
+        enhance: i32,
+        jp: i64,
+        learned: &BTreeMap<u32, u8>,
+        skill: u32,
+    ) -> LearningOffer {
+        let rules = stages
+            .iter()
+            .filter_map(|stage| self.rules.get(&stage.tree).and_then(|tree| tree.get(&skill)))
+            .flatten()
+            .collect::<Vec<_>>();
+        let level_of = |tree: i32| stages.iter().find(|s| s.tree == tree).map_or(0, |s| s.level);
+        self.quote(
+            skill,
+            jp,
+            learned,
+            rules,
+            // Les lignes à compétence aléatoire (groupe) ne sont pas prises en charge.
+            |rule| rule.group == 0,
+            |rule| {
+                if level_of(rule.tree) < rule.job_level {
+                    Some(LearnStatus::JobLevel)
+                } else if enhance < rule.enhance_min || enhance > rule.enhance_max {
+                    Some(LearnStatus::Prerequisite)
+                } else {
+                    None
+                }
+            },
+        )
+    }
+
+    /// Compétences des arbres d'une créature et compétences déjà apprises, avec leur offre.
+    pub fn creature_catalog(
+        &self,
+        stages: &[CreatureStage],
+        enhance: i32,
+        jp: i64,
+        learned: &BTreeMap<u32, u8>,
+    ) -> Vec<LearningOffer> {
+        let mut ids: BTreeSet<u32> = stages
+            .iter()
+            .filter_map(|stage| self.rules.get(&stage.tree))
+            .flat_map(|t| t.keys().copied())
+            .collect();
+        ids.extend(learned.keys().copied());
+        ids.into_iter()
+            .take(MAX_SKILLS + 1)
+            .map(|id| self.creature_offer(stages, enhance, jp, learned, id))
+            .collect()
+    }
+
+    /// Calcul commun : niveau suivant, palier de la ligne, coût, contrôles. `supported` écarte les
+    /// lignes non prises en charge ; `gate` renvoie le statut d'un niveau/stade insuffisant.
+    fn quote(
+        &self,
+        skill: u32,
+        jp: i64,
+        learned: &BTreeMap<u32, u8>,
+        rules: Vec<&LearningRule>,
+        supported: impl Fn(&LearningRule) -> bool,
+        gate: impl Fn(&LearningRule) -> Option<LearnStatus>,
+    ) -> LearningOffer {
         let current = learned.get(&skill).copied().unwrap_or(0);
         let mut base = LearningOffer {
             skill,
@@ -186,15 +288,10 @@ impl SkillBook {
             base.status = LearnStatus::InvalidData;
             return base;
         }
-        let Some(rules) = self
-            .jobs
-            .get(&job)
-            .and_then(|tree| self.rules.get(tree))
-            .and_then(|tree| tree.get(&skill))
-        else {
+        if rules.is_empty() {
             base.status = LearnStatus::WrongJob;
             return base;
-        };
+        }
         base.maximum = rules
             .iter()
             .map(|r| r.max.min(MAX_SKILL_LEVEL))
@@ -220,7 +317,7 @@ impl SkillBook {
                 .any(|(id, level)| (*id == 0) != (*level == 0) || *level > MAX_SKILL_LEVEL)
             {
                 offer.status = LearnStatus::InvalidData;
-            } else if rule.group != 0 || rule.enhance_min > 0 || rule.enhance_max < 0 {
+            } else if !supported(rule) {
                 offer.status = LearnStatus::UnsupportedRule;
             } else {
                 let raw = definition.learning_jp[(base.next - 1) as usize];
@@ -234,10 +331,8 @@ impl SkillBook {
                     offer.status = LearnStatus::InvalidData;
                 } else {
                     offer.cost = Some(scaled.trunc() as i64);
-                    offer.status = if u16::from(player_level) < rule.player_level {
-                        LearnStatus::PlayerLevel
-                    } else if job_level < i32::from(rule.job_level) {
-                        LearnStatus::JobLevel
+                    offer.status = if let Some(status) = gate(rule) {
+                        status
                     } else if rule.prerequisites.iter().any(|(id, level)| {
                         *id != 0 && learned.get(id).copied().unwrap_or(0) < *level
                     }) {
@@ -433,6 +528,53 @@ mod tests {
                 .status,
             LearnStatus::WrongJob
         );
+    }
+    #[test]
+    fn creature_rules_use_stage_level_card_enhancement_and_every_form_tree() {
+        let mut first = rule(42);
+        first.tree = 1801;
+        first.job_level = 10;
+        first.player_level = 99; // colonne `lv` : ignorée pour une créature
+        let mut second = rule(43);
+        second.tree = 1802;
+        second.enhance_min = 2;
+        let b = book(vec![first, second]);
+        let stages = [CreatureStage { tree: 1801, level: 9 }, CreatureStage { tree: 1802, level: 60 }];
+        let none = BTreeMap::new();
+        assert_eq!(b.creature_offer(&stages, 0, 100, &none, 42).status, LearnStatus::JobLevel);
+        let stages = [CreatureStage { tree: 1801, level: 10 }, CreatureStage { tree: 1802, level: 60 }];
+        let o = b.creature_offer(&stages, 0, 100, &none, 42);
+        assert_eq!((o.status, o.cost, o.next), (LearnStatus::Ready, Some(10), 1));
+        assert_eq!(b.creature_offer(&stages, 1, 100, &none, 43).status, LearnStatus::Prerequisite);
+        assert_eq!(b.creature_offer(&stages, 2, 100, &none, 43).status, LearnStatus::Ready);
+        assert_eq!(b.creature_offer(&stages[..1], 2, 100, &none, 43).status, LearnStatus::WrongJob);
+        assert_eq!(b.creature_offer(&stages, 0, 9, &none, 42).status, LearnStatus::NotEnoughJp);
+        assert_eq!(b.creature_offer(&stages, 0, 100, &BTreeMap::from([(42, 3)]), 42).status, LearnStatus::Maximum);
+        let ids: Vec<u32> = b.creature_catalog(&stages, 0, 0, &none).iter().map(|o| o.skill).collect();
+        assert_eq!(ids, vec![42, 43]);
+        // L'arbre d'un métier de joueur ne sert pas à une créature, et inversement.
+        assert_eq!(b.offer(100, 99, 99, 100, &none, 42).status, LearnStatus::WrongJob);
+    }
+    #[test]
+    fn available_local_creature_trees_follow_the_form_id() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client-data/server-data/dbc");
+        if !path.join("Skill.dbc").exists() {
+            return;
+        }
+        let b = SkillBook::open(&path).unwrap();
+        let none = BTreeMap::new();
+        let yeti = [CreatureStage { tree: 1801, level: 1 }];
+        // Arbre 1801 au niveau 1 : 44001 (max 1), 40002 et 40042 (max 10) ; 45105 attend le niveau 10.
+        for id in [44001, 40002, 40042] {
+            let o = b.creature_offer(&yeti, 0, i64::MAX, &none, id);
+            assert_eq!(o.status, LearnStatus::Ready, "{id}");
+        }
+        assert_eq!(b.creature_offer(&yeti, 0, i64::MAX, &none, 44001).maximum, 1);
+        assert_eq!(b.creature_offer(&yeti, 0, i64::MAX, &none, 40002).maximum, 10);
+        assert_eq!(b.creature_offer(&yeti, 0, i64::MAX, &none, 45105).status, LearnStatus::JobLevel);
+        let grown = [CreatureStage { tree: 1801, level: 10 }];
+        assert_eq!(b.creature_offer(&grown, 0, i64::MAX, &none, 45105).status, LearnStatus::Ready);
+        assert!(b.creature_catalog(&yeti, 0, 0, &none).len() >= 20);
     }
     #[test]
     fn available_local_skill_tables_load_and_keep_starter_job_mapping() {

@@ -60,7 +60,8 @@ Evidence IDs REA principaux :
 | TS_SC_SHOW_SUMMON_NAME_CHANGE | 322 | S→C | 11 | +7 u32 summon_handle | kind 0x67 → FUN_00760c80 : ouvre la saisie du nouveau nom (§15) [O] |
 | TS_CS_CHANGE_SUMMON_NAME | 323 | C→S | **26** | +7 char[19] name (sans handle) | FUN_006d2e60 kind 0x46d (0x6d634c) et FUN_006d09a0 [O] |
 | TS_CS_GET_SUMMON_SETUP_INFO | 324 | C→S | **8** | +7 u8 = 1 si la fenêtre 0x2c n'est pas ouverte (FUN_009b68a0(0x2c) == 0) | FUN_006d2e60 kind 0x3a, chaîne `req_summon_formation` (0x6d3601) [O] ; réponse attendue : 303 [D] |
-| TS_CS_SUMMON_CARD_SKILL_LIST | 452 | C→S | 11 | +7 u32 handle (carte [D]) | FUN_006d2e60 kind 0x4e1 (0x6d6490) et FUN_006d0940 [O] |
+| TS_SC_SKILL_LEVEL_LIST | 451 | S→C | 9 + 5n | +7 u16 n ; n × {i32 skill_id, u8 level} | kind 0xb2 → FUN_0075c790 : liste du dos de la carte (§18) [O format, D id] |
+| TS_CS_SUMMON_CARD_SKILL_LIST | 452 | C→S | 11 | +7 u32 card_handle | FUN_006d2e60 kind 0x4e1 (0x6d6490) et FUN_006d0940, bouton `button_flip` FUN_0075cdd0 (§18) [O] |
 
 Le **corps de 301 et 307 est identique jusqu'à +0x25** (le parseur réutilise le même schéma de copie,
 16 + 2 + 1 octets pour le nom). La chaîne `name` est copiée telle quelle (19 octets, NUL inclus) [O].
@@ -289,7 +290,8 @@ Autres tables mesurées (non analysées côté client) [O mesure] : db_creaturee
 - Consommateurs de 306 (kind 0x28), 322 (kind 0x67) et de l'octet `open_dialog` de 303 : non identifiés (IHM).
   Mise à jour de la fiche par 307 non localisée.
 - Paquet 311 (hors table TM_) : seule l'écriture `[DAT_00ed0998]+0x11f4` est observée.
-- ENTER +0x5f (octet du ctor SGameCreature) et `db_creature` +0x0c, +0x18, +0x1c, +0x392..+0x3a2 : sens inconnu.
+- ENTER +0x5f (octet du ctor SGameCreature) et `db_creature` +0x0c, +0x18, +0x1c : sens inconnu (+0x392..+0x3a2 = arbres de
+  compétences, §18).
 - db_summonexp colonnes +0x08 / +0x10 : jamais lues par le client.
 - TS_SC_TAMING_INFO : modes 0 à 3 décrits dans `taming_protocol.md` §2 ; sens des modes 2 et 3 déduit.
 - Tailles S→C = étendue lue par le parseur ; un serveur officiel peut envoyer des octets supplémentaires ignorés.
@@ -386,7 +388,7 @@ la créature étaient rejetés.
 | Riposte | le monstre frappé vise la créature ; ses coups lui retirent des PV (509 aussi envoyé au maître pour la fiche) |
 | Mort | plus d'attaque ni de cible ; renvoi (305 puis LEAVE) au bout de 5 s **[D]** ; PV pleins à la prochaine invocation |
 | Récompense | au maître **[D]** ; **la créature ne gagne pas encore d'EXP** |
-| Compétences de créature | refusées (TS_SC_RESULT 400, code non nul : la machine du client se libère) |
+| Compétences de créature | lancement refusé (TS_SC_RESULT 400, code non nul : la machine du client se libère) ; apprentissage : §18 |
 
 Validation (MariaDB de test isolée, `rz-bot --summon --summon-attack`) : Yéti niveau 1 invoqué, attaque avec son handle, deux coups de 5,
 riposte du monstre (52 puis 49 : PV 100 → 48 → 0), renvoi 5 s plus tard ; le joueur ne part pas au combat. Tests unitaires : ordres
@@ -616,3 +618,95 @@ d'attaque de la créature.
 | Envoi de chat FUN_006d77a0 | `ev_946a3be421ff43c3227f5f021cba67d8e5338c8fb8c860d945683597954194dc` |
 | Chaînes « mount », table de commandes 0xd31200 | `ev_1f65fc47f579efb0b5a4b073554b14487931cf92c1def6617792f2232bb15709` / `ev_f4c449b3f4c588509e1e04b974a413d2e573e16b0011f871b0dc7ac75465065a` |
 | Lecteurs de la fiche (dont FUN_006c6b20, contrôles de montée) | `ev_54a38c2b80fd6dd8fc884b8c04be709dfe251c8fe9d0675d7bca35eeac1d892c` / `ev_3abf5d256ebfe6b315626337a198390b4f9d79992070f4b59f3afc6691e20987` |
+
+## 18. Compétences des créatures (2026-12-08)
+
+### 18.1 Constats
+
+- **Dos de la carte** [O] :
+  - le bouton `button_flip` de la fenêtre carte 0x73 (FUN_0075cdd0) ferme 0x73 et ouvre 0x74 ;
+  - si `wnd+0x46c` ≠ 0, il poste SIMSG 0x4e1 → FUN_006d0940 : **452** avec le `card_handle` (`wnd+0x468`) ;
+  - la fenêtre 0x74 est SUICreatureCardBackWnd (`window_creature_card_back.nui`, vtable 0xd376e0, gestionnaire
+    FUN_0075c790). Elle se remplit sur le kind 0xb2 : `+7 u16 n`, puis n × `{i32 skill_id, u8 level}`, soit
+    9 + 5n octets, sans handle ;
+  - un 403 dont la cible est le `card_handle` est ignoré : la réponse attendue est un 451 [D].
+- **Niveaux de stade** [O] :
+  - la fiche SCreatureSlotMgr garde trois int à fiche+0x88 / +0x8c / +0x90. FUN_0070ffd0 les met à 0 à la
+    création de la fiche (301) ;
+  - **seul FUN_00710e80 les écrit**, appelé par FUN_006cd320 pour chaque objet d'un TS_SC_INVENTORY (207). Il
+    retrouve la fiche par le **handle de la carte** et recopie les int 1 à 3 du bloc `socket[4]` (entrée+0x28).
+    Dans le paquet, pour l'objet i (base = 9 + i × 0x14b) : stade 1 à base+0x2c, stade 2 à +0x30, stade 3 à +0x34 ;
+  - sans fiche (aucun 301 reçu avant), rien n'est écrit. Un 207 de la carte doit donc suivre le 301 ;
+  - le rôle de `socket[0]` d'une carte n'est pas établi [?].
+- **Fenêtre d'apprentissage** SUICreatureSkillFundWnd (vtable 0xd39d6c) [O] :
+  - fonctions : événements 0x769c30, SIMSG 0x769ac0, liste 0x76a100, ligne 0x76a900, apprentissage 0x76b0f0 ;
+  - **onglets** (FUN_0076a100) : un par niveau de stade consécutif non nul et différent de −1 ;
+  - **arbres** : chaque forme de la chaîne d'évolution (forme précédente via FUN_00660920) lit 5 `skill_tree_id`
+    à db_creature rec+0x392..+0x3a2. Pour 133 créatures, rec+0x392 = id de la créature (1801 → arbre 1801) ;
+  - **filtres de ligne** :
+    - `job_lv` (row+0x18) ≤ niveau du stade de l'onglet ;
+    - `cenhance_min` ≤ E ≤ `cenhance_max`, où E est l'octet +0x28 de l'objet carte [D : son enchantement] ;
+    - `lv` (row+0x14) et `jp_ratio` (row+0x1c) ne sont jamais lus ;
+  - **ligne** (FUN_0076a900) :
+    - prérequis : niveau courant ≥ `min_skill_lv` − 1, et chaque `need_skill_k` au niveau `need_lv_k` ;
+    - coût : db_skill `jp_L` (+0x15d + 4L) si L < 50, sinon `jp_50` ;
+    - bouton « Up » grisé si les JP de la fiche (+0x40, i64) sont inférieurs au coût ;
+  - **envoi** (FUN_0076b0f0) : exige cur + 1 ≤ `max_skill_lv` (row+0x10), puis envoie le **402** avec `target` =
+    `summon_handle`, `skill_level` = cur + 1 ;
+  - rafraîchissement de la fenêtre (FUN_00769ac0) : 403, 404, 1002, 1003 (JP de la fiche, FUN_007111f0), 507 avec
+    les ids de propriété 8 / 9 / 0x12, TS_SC_RESULT de la requête 0x19a.
+- **Données** [O] :
+  - arbre 1801 au `job_lv` 1 : 44001 (max 1), 40002 et 40042 (max 10) ;
+  - ensuite : 45105 (10), 45002 (15), 40522 / 40542 / 45205 (20), … jusqu'au `job_lv` 51 ;
+  - toutes les lignes de créature ont `jp_ratio` 1 et `cenhance_max` 5 ;
+  - 40002, 40042 et 44001 coûtent 1 JP par niveau sur les trois premiers niveaux.
+- **Lancement par la créature** [O] : FUN_0096b840 (SGameLocalCreature) envoie un 400 de 31 octets avec
+  `caster` = handle de la créature. Aucun contrôle de PM, de recharge ou de portée n'y figure.
+
+### 18.2 Implémentation RappelzCore
+
+| Élément | Choix |
+|---|---|
+| Stockage | `character_pet.abdata` (texte libre d'AzerothCore) : paires `clé=valeur;`, soit `jp`, `ev_1_level` et `ev_2_level`. `pet_spell` : une ligne par compétence, `guid` = carte, `spell` = id db_skill, `active` = niveau. Aucune colonne ajoutée |
+| JP | gagnés avec l'EXP par la créature invoquée : JP du monstre × `Rappelz.SummonExpRate` **[D]**, même au niveau maximal. Sauvegardés avec l'EXP, puis 1003 sur la créature |
+| Niveaux de stade | stade courant = niveau actuel. Stade quitté = niveau enregistré à l'évolution (`ev_i_level`), sinon seuil d'évolution de la forme (50 / 100) **[D]**. Jamais au-dessus du niveau actuel. Envoyés dans `socket[1..3]` de la carte (207) ; la carte est renvoyée après chaque 301 de connexion et à chaque niveau gagné |
+| Règles | `SkillBook::creature_offer` : arbres de toutes les formes de la chaîne, chacun avec le niveau de son stade. Contrôles : `job_lv`, prérequis, JP et niveau maximal ; enchantement de carte compté 0 (pas encore enregistré) ; `lv` ignoré, comme le client |
+| 402 | cible = une créature du joueur. Le niveau demandé doit être le suivant, sinon refus « périmée ». La base est écrite d'abord, en une transaction (abdata + pet_spell). Puis 1003 (JP restants), 403 de la compétence (type 0) et TS_SC_RESULT 0. Refus : TS_SC_RESULT non nul et message |
+| Connexion | après le 301 de chaque carte : 1003 avec les JP, puis 403 complet (type 1) sur la créature |
+| 452 | 451 avec les compétences de la carte, vide si la carte n'a pas de créature |
+| Suppression | la carte détruite emporte ses lignes `pet_spell` |
+| Non fait | lancement d'une compétence par la créature (400 avec son handle : toujours refusé, §13.3) ; compétences de base données sans apprentissage [D, non retenu] ; enchantement de carte |
+
+Validation (MariaDB de test isolée, `rz-bot --summon-code 1801 --creature-learn … --card-skills`, Yéti niveau 1
+avec 3 JP posés en base) :
+- 40002 niveau 1, 40002 niveau 2 et 44001 appris : 1003 à 2, 1 puis 0 JP, 403 de type 0, résultat 0 ;
+- 45105 refusé (« Niveau de la créature insuffisant », code 6), puis 40042 refusé (« pas assez de JP ») ;
+- en base : `abdata` = `jp=0`, `pet_spell` 40002 / 2 et 44001 / 1 ;
+- reconnexion : 403 complet `[(40002, 2), (44001, 1)]`, 1003 à 0 JP, 451 identique. Niveaux de stade
+  `[1, 0, 0]` pour le Yéti et `[50, 100, 100]` pour la carte Fenrir 2903 niveau 100 ;
+- combat (Loup 719 posé par `.spawn`, Yéti invoqué) : +5 EXP et +3 JP pour la créature, niveau 2, carte
+  renvoyée avec `[2, 0, 0]`, `abdata` = `jp=3`.
+
+Données remises à leur état d'origine après le test.
+
+Tests unitaires :
+- règles de créature (`creature_rules_use_stage_level_card_enhancement_and_every_form_tree`, et sur les vraies
+  données `available_local_creature_trees_follow_the_form_id`) ;
+- niveaux de stade (`stage_levels_use_recorded_evolution_levels_then_thresholds`) ;
+- `abdata` (`abdata_pairs_round_trip_and_bad_values_fall_back`) ;
+- format du 451.
+
+**Non vérifié** :
+- le client graphique d'origine (onglets, fenêtre, dos de la carte) ;
+- le partage réel des JP entre maître et créature sur un serveur officiel.
+
+| Contenu | Evidence ID |
+|---|---|
+| FUN_0075cdd0 (`button_flip`, 452) / appelants de FUN_006d0940 | `ev_f5294be357a0f3dcd7a4a8cf557f6ad67d288d8e677ba1b2310623388363e1be` / `ev_9e5f5b102e90bf377ca6f37537ebd6734c1a9dbd67abc47858cae042b96013ef` |
+| FUN_0075c790 (dos de la carte, kind 0xb2) | `ev_47fb27193e5d40f191681160955dcb2378ae7640f86d6540c90467905b6cb9be` |
+| FUN_0076a100 (onglets, arbres, filtres) | `ev_3f043c0a43e56b1929bbbd68d59d9778c574ec8a4a46eb5464a2a32622dcb873` |
+| FUN_0076a900 (ligne, coût, prérequis) et ses appelants | `ev_fd64ce961e9fd6de525b14e5612df1b5ec11be087b3e7fc0cb26ed31bc061233` / `ev_811da56370f082b7b8be15ea1a03bd54d4c9662fd8fb719c2c28ecd8bf4923a2` |
+| FUN_0076b0f0 (envoi du 402) | `ev_b7a97df0720f90b93cd630ee9138c5f243bbf455c17aa545af8faeff2ab3847d` |
+| FUN_00710e80 (niveaux de stade) : assembleur / appelants | `ev_af6fe3cf518f4e5cd175e0a44fd26c0946f8f1bf1ac80515b9b310fcee7bbed5` / `ev_32b969c4dcc685738849ef5902f9277ea89c0fdd773c0c1f84259bf4cde9e88a` |
+| FUN_007104d0 (fiche par carte) : pseudo-code / appelants | `ev_7407e3a62f4f993437128896263781ad8a7fd15fa42e62f43aa9184b4acb52cd` / `ev_d845289f24db058c64f4982a69e7557f8fad37701ba09f999dc124b6d6b016d1` |
+| FUN_006d2e60 (kind 0x16 → FUN_006cd320) : pseudo-code / appelés | `ev_fcbea5235e2a5efd24c35551e8aef307f4d76cbd22393a2b6ddcc8f4c383e1b3` / `ev_ef976b983b253f2390a926288a1a3b2007af021aecdcc393f74210da7ec7b519` |

@@ -29,6 +29,9 @@ pub struct CreatureDef {
     /// Vitesses de monture (+0x039 / +0x03d) : le client ne les lit pas, le serveur s'en sert [D].
     pub riding_walk_speed: i32,
     pub riding_run_speed: i32,
+    /// Arbres de compétences de la forme (db_creature +0x392..+0x3a2, 5 × i32, 0 = aucun) : le client les
+    /// lit pour la fenêtre d'apprentissage (FUN_0076a100) ; en pratique l'arbre vaut l'id de la forme [O].
+    pub skill_trees: [i32; 5],
 }
 
 impl CreatureDef {
@@ -91,6 +94,7 @@ impl CreatureBook {
                 riding_only: r.int("is_riding_only").clamp(-128, 127) as i8,
                 riding_walk_speed: r.int("riding_walk_speed"),
                 riding_run_speed: r.int("riding_run_speed"),
+                skill_trees: ["u_392", "u_396", "u_39a", "u_39e", "u_3a2"].map(|k| r.int(k)),
             });
         }
         Self { creatures }
@@ -98,6 +102,20 @@ impl CreatureBook {
 
     pub fn get(&self, id: u32) -> Option<&CreatureDef> {
         self.creatures.get(&id)
+    }
+
+    /// Formes de la chaîne d'évolution jusqu'à `id` compris, de la première à `id` (le client remonte
+    /// la forme précédente pour ses onglets, FUN_00660920). Chaque forme n'a qu'un antécédent dans les
+    /// données ; la chaîne est bornée à 3 stades.
+    pub fn chain(&self, id: u32) -> Vec<&CreatureDef> {
+        let mut forms = Vec::new();
+        let mut current = self.get(id);
+        while let Some(c) = current.filter(|_| forms.len() < 3) {
+            forms.push(c);
+            current = self.creatures.values().find(|p| p.evolve_target == c.id && p.id != c.id);
+        }
+        forms.reverse();
+        forms
     }
 
     /// Créature par défaut d'un objet carte : `Item.summon_id`, si l'objet est une carte connue.
@@ -151,5 +169,11 @@ mod tests {
         let ornitho = book.get(1001).unwrap();
         assert_eq!((ornitho.rideable(), ornitho.riding_speed()), (true, 200));
         assert_eq!(book.get(2703).map(|c| (c.riding_only, c.riding_speed())), Some((2, 280)));
+        // Arbres de compétences : celui de la forme, et la chaîne d'évolution remonte jusqu'au stade 1.
+        assert_eq!(book.get(1801).unwrap().skill_trees, [1801, 0, 0, 0, 0]);
+        let ids: Vec<u32> = book.chain(2903).iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![2901, 2902, 2903]);
+        assert_eq!(book.chain(2901).len(), 1);
+        assert!(book.chain(0).is_empty());
     }
 }

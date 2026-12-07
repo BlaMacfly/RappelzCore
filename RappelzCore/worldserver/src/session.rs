@@ -26,6 +26,8 @@ pub struct InGame {
     pub pets: Vec<rz_database::pets::Pet>,
     /// Renommage ouvert par 322 : (objet « Change-Nom de Créature », carte de la créature invoquée).
     pub rename_ticket: Option<(u32, u32)>,
+    /// JP, niveaux de stade et compétences de chaque créature, par carte (creature_skills.rs).
+    pub creature_progress: std::collections::HashMap<u32, rz_database::pets::PetProgress>,
 }
 
 pub struct Session {
@@ -480,7 +482,7 @@ impl Session {
         if !s.motd.is_empty() {
             ctx.world.lock().unwrap().notify(handle, &s.motd);
         }
-        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new(), rename_ticket: None });
+        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new(), rename_ticket: None, creature_progress: Default::default() });
         self.events_rx = Some(events_rx);
         self.send_initial_state();
         self.sync_pets().await?;

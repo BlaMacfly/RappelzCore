@@ -56,6 +56,7 @@ pub fn handles(id: u16) -> bool {
             | gid::TS_CS_SKILL
             | gid::TS_CS_REMOVE_STATE
             | gid::TS_CS_LEARN_SKILL
+            | gid::TS_CS_SUMMON_CARD_SKILL_LIST
             | gid::TS_CS_PUTOFF_ITEM
             | gid::TS_CS_DROP_ITEM
             | gid::TS_CS_USE_ITEM
@@ -142,6 +143,8 @@ impl Session {
                 .or_else(|| (!self.ctx.settings.blank_cards).then(|| self.ctx.data.items.get(&it.entry).map(|i| i.card_creature)).flatten())
                 .unwrap_or(0),
             level: 1,
+            // Carte de créature : niveaux de stade (creature_skills.rs).
+            socket: self.card_sockets(it),
             wear_position: if it.worn() {
                 it.slot as i16
             } else if it.stored() {
@@ -385,6 +388,7 @@ impl Session {
             gid::TS_EQUIP_SUMMON => self.set_formation(game::EquipSummon::from_packet(&p)?).await?,
             gid::TS_CS_GET_SUMMON_SETUP_INFO => self.send_formation(),
             gid::TS_CS_CHANGE_SUMMON_NAME => self.rename_summon(game::CsChangeSummonName::from_packet(&p)?.0).await?,
+            gid::TS_CS_SUMMON_CARD_SKILL_LIST => self.card_skill_list(game::CsSummonCardSkillList::from_packet(&p)?.0),
             gid::TS_CS_CANCEL_ACTION => {
                 let who = game::CsCancelAction::from_packet(&p)?.0;
                 let mut world=self.ctx.world.lock().unwrap();
@@ -586,7 +590,7 @@ impl Session {
                 }
                 self.quest_kill(monster_id).await?;
                 if let Some(card) = summon {
-                    self.summon_reward(card, exp).await?;
+                    self.summon_reward(card, exp, jp).await?;
                 }
             }
             WorldEvent::TradeUncertain => {
