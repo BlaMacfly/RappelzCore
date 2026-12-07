@@ -81,6 +81,17 @@ pub async fn transfer(db: &MySqlPool, card: u32, owner: u32) -> Result<()> {
     Ok(())
 }
 
+/// Évolution : nouvelle forme (`entry`) et nom, le niveau et l'EXP sont gardés.
+pub async fn evolve(db: &MySqlPool, card: u32, entry: u32, name: &str) -> Result<()> {
+    sqlx::query("UPDATE character_pet SET entry = ?, name = ?, savetime = UNIX_TIMESTAMP() WHERE id = ?")
+        .bind(entry)
+        .bind(name)
+        .bind(card)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Nouveau nom (objet « Change-Nom de Créature ») ; `renamed` comme le renommage de familier d'AzerothCore.
 pub async fn rename(db: &MySqlPool, card: u32, name: &str) -> Result<()> {
     sqlx::query("UPDATE character_pet SET name = ?, renamed = 1 WHERE id = ?").bind(name).bind(card).execute(db).await?;

@@ -3,8 +3,8 @@
 //! 4001 / 4002, la cible étant le handle de la **carte**.
 //!
 //! Socle actuel : fiches (301), formation (303/324), invoquer, renvoyer, suivi du maître,
-//! visibilité, combat. L'incantation de 4001 / 4002 est dans `spells.rs`. Pas encore : EXP,
-//! évolution, compétences de créature, monture, équipement.
+//! visibilité, combat, EXP. L'incantation de 4001 / 4002 est dans `spells.rs`, le renommage dans
+//! `rename.rs`, l'évolution dans `evolution.rs`. Pas encore : compétences de créature, monture, équipement.
 //!
 //! Le client pilote lui-même sa créature (docs/re/summon_protocol.md §13) : attaque, déplacement
 //! et annulation arrivent avec le handle de la créature. Le serveur ne la déplace que tant que le

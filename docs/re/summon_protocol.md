@@ -52,7 +52,7 @@ Evidence IDs REA principaux :
 | TS_CS_SUMMON | 304 | C→S | — | — | **aucun constructeur trouvé** (§5) : l'invocation passe par TS_CS_SKILL 4001 [O absence, voir limites] |
 | TS_SC_UNSUMMON | 305 | S→C | 11 | +7 u32 summon_handle | kind 0x27 (monde FUN_006b2130) : si l'objet existe et est de type 4, FX 0x13cb, marque obj+0x5e4 = 1 [O] |
 | TS_SC_UNSUMMON_NOTICE | 306 | S→C | 15 | +7 u32 summon_handle [D] ; +0xb u32 (délai ?) [D] | kind 0x28 ; consommateur non identifié [O parse] |
-| TS_SC_SUMMON_EVOLUTION | 307 | S→C | **38** | +7 u32 card_handle [D] ; +0xb u32 summon_handle ; +0xf char[19] name ; +0x22 i32 code (nouvelle forme) | kind 0x29 (monde) : FX 0x13cb sur l'objet summon_handle [O] ; mise à jour de la fiche non localisée [?] |
+| TS_SC_SUMMON_EVOLUTION | 307 | S→C | **38** | +7 u32 card_handle [D] ; +0xb u32 summon_handle ; +0xf char[19] name ; +0x22 i32 code (nouvelle forme) | kind 0x29 (monde) : FX 0x13cb sur l'objet summon_handle s'il existe [O] ; la fiche n'est mise à jour que par un 301 (§16) |
 | TS_SC_TAMING_INFO | 310 | S→C | 16 | +7 u8 mode ; +8 u32 tamer_handle [D] ; +0xc u32 target_handle | kind 0x2e (monde) : mode 0 = début (drapeau monde+0x128), 1, 2/3 = fin (FX + IHM) [O branches, D sens] |
 | (sans nom TM_) | 311 | S→C | 11 | +7 u32 | écrit directement dans `[DAT_00ed0998]+0x11f4` (pas d'objet SMSG) [O] ; sens [?] |
 | TS_SC_MOUNT_SUMMON | 320 | S→C | **24** | +7 u32 handle (cavalier) ; +0xb u32 summon_handle ; +0xf f32 x ; +0x13 f32 y ; +0x17 u8 success | kind 0x4d → FUN_006afa10 (monde) + message 0x168 si joueur local [O] |
@@ -274,8 +274,8 @@ Autres tables mesurées (non analysées côté client) [O mesure] : db_creaturee
   Le serveur peut prévenir par 306 (summon_handle, délai) avant un renvoi forcé.
 - **Monture** : `/mount_creature` → S→C **320** (cavalier, créature, x, y, success = 1) ; descente → **321**.
 - **Montée de niveau** : EXP_UPDATE (1003) puis LEVEL_UPDATE (1002) avec summon_handle ; barre d'EXP recalculée
-  depuis db_summonexp (§8). **Évolution** : S→C **307** (card_handle, summon_handle, nouveau name/code) ;
-  envoyer aussi 301 avec le nouveau code pour mettre la fiche à jour, et un nouvel ENTER si invoquée.
+  depuis db_summonexp (§8). **Évolution** (dialogue d'éleveur, créature dans sa carte) : S→C **307**
+  (card_handle, summon_handle, nouveau name/code), puis 301 avec le nouveau code et la carte (§16).
 - **Renommer** : objet « Change-Nom de Créature » → S→C 322 (summon_handle) → C→S 323 (`name[19]`) → S→C 301 avec le
   nouveau nom (§15).
 - **Suppression d'une carte** : S→C 302 (card_handle) puis retrait d'inventaire.
@@ -343,8 +343,8 @@ deux joueurs : 302 chez l'un, 301 chez l'autre, `character_pet.owner` modifié. 
 d'origine.**
 
 Restent à faire : combat et EXP des créatures, statistiques réelles (PV/PM provisoires tirés du niveau, pleins à
-chaque invocation), évolution (307), monture (320/321), équipement de créature, familiers
-(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. Le renommage (322/323) est fait : §15. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
+chaque invocation), monture (320/321), équipement de créature, familiers
+(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. Le renommage (322/323) est fait : §15. L'évolution (307) est faite : §16. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
 `skill_protocol.md` §14.
 
 ## 13. Créature pilotée par le client — combat (2026-11-26)
@@ -478,3 +478,65 @@ Validation (MariaDB de test isolée, `rz-bot --summon --summon-code 2901 --renam
 | 301 sur une fiche connue FUN_0070ffd0 ; destruction FUN_007102f0 | `ev_004639579674478fa1c193b04cc34e4996b42d5fa9204f38ed6db194d50933bc` / `ev_a472e85f8375de7fd66744303a45804a3075da9cad85fd1932f99d576ca70188` |
 | Gestionnaire FUN_006d2e60 (cas 0x23 / 0x24 / 0x46d) | `ev_451b36618809eaf0385248ac1b6051152070e7fc39a112567f11c8893bca18c5` |
 | ENTER de la créature FUN_006c67b0 ; autre ouverture de la saisie FUN_0077ec10 | `ev_73273a4c38f5ca79d10bf0f9a8ce9c1ea4524b6cedc3e2f0c1be0a55a1b32d03` / `ev_2cc8f4481bb85b6345ad2fd09f6951a9881d99293789e4c5b2d248e70b7c2eb5` |
+
+## 16. Évolution des créatures (2026-12-07)
+
+### 16.1 Constats
+
+- **Pas de paquet de demande.** Le client ne contient que la commande MJ `/run creature_evolution(%u)` (FUN_006de970,
+  sans appelant direct, à côté des autres `/run set_creature_value(...)`). C'est une fonction du script serveur, appelée
+  normalement depuis le dialogue d'un PNJ [O].
+- **Éleveurs** : PNJ dont le `contact_script` est `NPC_CreatureSetup_*_contact()` [O, données] :
+
+  | PNJ | Nom | Script |
+  |---|---|---|
+  | 1001 | Andariel | `NPC_CreatureSetup_Deva_contact()` |
+  | 2001 | Schweinatz | `NPC_CreatureSetup_Asura_contact()` |
+  | 3025 | Rudmiyu | `NPC_Tutorial_CreatureSetup_contact()` (tutoriel) |
+  | 4001 | Aleia | `NPC_CreatureSetup_Gaia_contact()` |
+  | 6001 | Mars | `NPC_CreatureSetup_Rondoh_contact()` |
+  | 7001 | Neville | `NPC_CreatureSetup_Secroute_contact()` |
+  | 7029 | Guesso | `NPC_CreatureSetup_Ancient_relic_contact()` |
+  | 15075 | Aleia (MJ) | `NPC_CreatureSetup_Gaia_contact()` |
+
+  L'import copie ce script dans `creature_template.ScriptName`.
+- **Règles**, d'après les textes des éleveurs (90100112, 90400112, 90702912) :
+  - stade 1 → 2 au **niveau 50**, stade 2 → 3 au **niveau 100** ;
+  - une créature qu'on ne fait pas évoluer continue de monter (« surévolution »), avec plus de points de compétence ;
+  - la créature doit être dans sa carte (90100115).
+- **Données** : la forme suivante est `evolve_target` (§7), toujours id + 1, d'un stade de plus, sur la même carte. Exemple :
+  2901 « Loup Bleu » → 2902 « Loup de Guerre » → 2903.
+- **Textes du dialogue** : 90010064 « Évolution de Créature », 90100113 (choix), 90100114 (aucune créature prête), 90100115
+  (créature invoquée), 90100116 (confirmation, `#@creature_name@#`), 90100117 (félicitations). Les autres villes ont des
+  séries équivalentes (902…, 904…, 906…, 907…).
+- **307 côté client** [O] : traité seulement par le gestionnaire monde (FUN_006b2130, kind 0x29).
+  - Il appelle un virtuel +0x198, puis pose l'effet 0x13cb sur la créature si elle est présente (type 4).
+  - Le gestionnaire jeu (FUN_006d2e60) ne le traite pas : la fiche (code, nom) n'est mise à jour que par un 301, qui
+    réécrit la fiche existante (§15.1).
+- Les commandes MJ `set_creature_value(…, "ev_1_level" / "ev_2_level", …)` indiquent que le serveur d'origine gardait le
+  niveau de chaque évolution [O, chaîne]. Ce n'est pas repris : AzerothCore n'a pas de colonne pour ça.
+
+### 16.2 Implémentation RappelzCore
+
+| Étape | Choix |
+|---|---|
+| Éleveur | `creature_template.ScriptName` contient `CreatureSetup` ; son dialogue gagne l'entrée « Évolution de Créature » (trigger `creature_evolution_list()`) |
+| Liste | cartes du sac dont la créature a une forme suivante et atteint le seuil (50 au stade 1, 100 au stade 2) ; trigger `creature_evolution(<handle de carte>)` ; aucune : 90100114 |
+| Choix | créature invoquée **ou en cours d'invocation** : 90100115 ; sinon confirmation 90100116, trigger `creature_evolution_confirm(<handle>)` |
+| Évolution | contrôles refaits. `character_pet.entry` passe à la forme suivante ; niveau et EXP sont gardés [D]. Un nom jamais changé (égal au nom de la forme) prend celui de la nouvelle forme ; un nom choisi est gardé [D]. Puis 307, 301 (nouveau code) et la carte (`summon_code`), et le texte 90100117 |
+| Contrôle | l'éleveur doit rester visible à chaque étape (comme l'entrepôt) |
+
+Validation (MariaDB de test isolée, `rz-bot --talk --evolve` près d'Andariel) :
+- Loup Bleu niveau 1 : « aucune créature prête » ;
+- niveau 50 : liste, confirmation, 307 puis 301 « Loup de Guerre » (2902) et carte 2902, base à jour ;
+- reconnexion : fiche et carte 2902, invocation de la nouvelle forme ;
+- forme 2 au niveau 50 : plus rien à faire évoluer ;
+- niveau 100 pendant l'invocation : refus 90100115 ;
+- créature rangée dans sa carte : 2903, le nom « Médor » est gardé.
+
+**Non vérifié** : le client graphique d'origine (effet, fiche, icône de la carte).
+
+| Contenu | Evidence ID |
+|---|---|
+| `/run creature_evolution(%u)` : chaîne, xref et FUN_006de970 | `ev_c50217bed422e42245cdbb99f9d7255de3ffd70388d137ca31b7866ace87a4cd` / `ev_71007b32482a8530ec6ac6890288217490474018f7c48a2738dfa9813f017fdb` |
+| Commandes `/run` du client (dont `set_creature_value`, `ev_1_level`) | `ev_0389ed27f617f00ce4aded52770fdd47bbe9cbd2a01a9a8a28bc86f5a99cc163` |

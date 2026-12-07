@@ -56,6 +56,7 @@ pub mod id {
     pub const TS_SC_REMOVE_SUMMON_INFO: u16 = 302;
     pub const TS_EQUIP_SUMMON: u16 = 303;
     pub const TS_SC_UNSUMMON: u16 = 305;
+    pub const TS_SC_SUMMON_EVOLUTION: u16 = 307;
     pub const TS_SC_TAMING_INFO: u16 = 310;
     pub const TS_SC_SHOW_SUMMON_NAME_CHANGE: u16 = 322;
     pub const TS_CS_CHANGE_SUMMON_NAME: u16 = 323;
@@ -1263,6 +1264,27 @@ impl Message for EquipSummon {
     }
 }
 
+/// TS_SC_SUMMON_EVOLUTION (307), 38 octets [O] : nouvelle forme. Le client ne fait qu'un effet (0x13cb) sur la
+/// créature si elle est présente ; la fiche suit par un 301 (docs/re/summon_protocol.md §16).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScSummonEvolution {
+    pub card_handle: u32,
+    pub summon_handle: u32,
+    pub name: String,
+    /// Id de db_creature de la nouvelle forme.
+    pub code: i32,
+}
+
+impl Message for ScSummonEvolution {
+    const ID: u16 = id::TS_SC_SUMMON_EVOLUTION;
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.card_handle).u32(self.summon_handle).fixed_str(&self.name, 19).i32(self.code);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { card_handle: r.u32()?, summon_handle: r.u32()?, name: r.fixed_str(19)?, code: r.i32()? })
+    }
+}
+
 /// TS_CS_CHANGE_SUMMON_NAME (323), 26 octets [O] : `+7 char[19] name`, sans handle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsChangeSummonName(pub String);
@@ -1902,6 +1924,9 @@ mod tests {
         assert_eq!(size_of(&e), 32);
         roundtrip(&e);
         assert_eq!(size_of(&CsChangeSummonName("A".into())), 26);
+        let e = ScSummonEvolution { card_handle: 1, summon_handle: 2, name: "Loup".into(), code: 2902 };
+        assert_eq!(size_of(&e), 38);
+        roundtrip(&e);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_SHOW_SUMMON_NAME_CHANGE }>(0x3000_0001)), 11);
         assert_eq!(size_of(&CsGetSummonSetupInfo(1)), 8);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_REMOVE_SUMMON_INFO }>(1)), 11);

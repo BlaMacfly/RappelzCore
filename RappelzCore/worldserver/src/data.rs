@@ -39,6 +39,8 @@ pub struct NpcSpawn {
     pub mp: i32,
     /// `creature_template.npcflag` (AzerothCore) : [`NPC_FLAG_BANKER`] = entrepôt.
     pub npcflag: u32,
+    /// `creature_template.ScriptName` : `contact_script` de NpcResource (ex. `NPC_CreatureSetup_Deva_contact()`).
+    pub script: String,
 }
 
 #[derive(Clone, Debug)]
@@ -153,7 +155,7 @@ impl GameData {
 
         let npc_res = NamedDbc::open(&dbc_dir, "npcresource").ok();
         let rows = sqlx::query(
-            "SELECT c.guid, c.id1, c.position_x, c.position_y, c.position_z, c.orientation, t.name, t.minlevel, t.npcflag \
+            "SELECT c.guid, c.id1, c.position_x, c.position_y, c.position_z, c.orientation, t.name, t.minlevel, t.npcflag, t.ScriptName \
              FROM creature c JOIN creature_template t ON t.entry = c.id1 WHERE c.id1 >= ? AND c.map = 0",
         )
         .bind(NPC_ENTRY_OFFSET)
@@ -179,6 +181,7 @@ impl GameData {
                     hp: res.map(|r| r.int("hp")).unwrap_or(100).max(1),
                     mp: res.map(|r| r.int("mp")).unwrap_or(0),
                     npcflag: r.get("npcflag"),
+                    script: r.get("ScriptName"),
                 }
             })
             .collect();
@@ -302,6 +305,11 @@ impl GameData {
     /// Le PNJ (`NpcResource.id`) tient-il un entrepôt ?
     pub fn is_banker(&self, npc_id: u32) -> bool {
         self.npcs.iter().any(|n| n.npc_id == npc_id && n.npcflag & NPC_FLAG_BANKER != 0)
+    }
+
+    /// Éleveur de créatures (`NPC_CreatureSetup_*`, dont celui du tutoriel) : évolution.
+    pub fn is_breeder(&self, npc_id: u32) -> bool {
+        self.npcs.iter().any(|n| n.npc_id == npc_id && n.script.contains("CreatureSetup"))
     }
 
     pub fn find_teleport(&self, name: &str) -> Option<&Teleport> {

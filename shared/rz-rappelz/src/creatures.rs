@@ -34,6 +34,17 @@ impl CreatureDef {
             _ => 150,
         }
     }
+
+    /// Niveau à partir duquel la créature peut passer à `evolve_target` : 50 au stade 1, 100 au stade 2
+    /// (textes 90100112 / 90400112 des éleveurs) [O, texte].
+    pub fn evolve_level(&self) -> Option<u16> {
+        match (self.form, self.evolve_target) {
+            (_, 0) => None,
+            (1, _) => Some(50),
+            (2, _) => Some(100),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +103,8 @@ mod tests {
         assert_eq!(b.card_creature(13, 42), 0, "créature inconnue");
         assert_eq!(b.card_creature(13, -5), 0);
         assert_eq!([0u8, 1, 2, 3].map(|form| CreatureDef { form, ..Default::default() }.max_level()), [60, 60, 115, 150]);
+        let at = |form, evolve_target| CreatureDef { form, evolve_target, ..Default::default() }.evolve_level();
+        assert_eq!([at(1, 2), at(2, 3), at(3, 0), at(1, 0), at(0, 5)], [Some(50), Some(100), None, None, None]);
     }
 
     /// Vraies tables converties, si présentes (non publiées).
@@ -104,5 +117,9 @@ mod tests {
         assert_eq!((c.form, c.evolve_target, c.card_id), (1, 1402, 540001));
         // Toute évolution mène à une créature existante.
         assert!(book.creatures.values().filter(|c| c.evolve_target > 0).all(|c| book.get(c.evolve_target).is_some()));
+        // Une forme suivante est toujours d'un stade de plus : seuils 50 puis 100.
+        assert!(book.creatures.values().filter(|c| c.evolve_target > 0).all(|c| book.get(c.evolve_target).unwrap().form == c.form + 1));
+        let wolf = book.get(2901).unwrap();
+        assert_eq!((wolf.form, wolf.evolve_target, wolf.evolve_level()), (1, 2902, Some(50)));
     }
 }

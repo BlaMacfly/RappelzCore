@@ -8,6 +8,7 @@ mod commands;
 mod soap;
 mod shutdown;
 mod data;
+mod evolution;
 mod gameplay;
 mod friend;
 mod guild;

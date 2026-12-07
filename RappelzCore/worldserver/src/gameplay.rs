@@ -324,6 +324,8 @@ impl Session {
                     if let Some(npc) = self.dialog_npc {
                         self.open_storage(npc);
                     }
+                } else if crate::evolution::handles(&trigger) {
+                    self.evolution_dialog(&trigger).await?;
                 } else if !self.quest_dialog(&trigger).await? {
                     self.dialog_choice(&trigger);
                 }
@@ -464,6 +466,9 @@ impl Session {
         let mut menu = self.quest_menu(npc_id);
         if self.ctx.data.is_banker(npc_id) {
             menu.push(("Entrepôt".to_string(), crate::storage::OPEN_TRIGGER.to_string()));
+        }
+        if self.ctx.data.is_breeder(npc_id) {
+            menu.push(self.evolution_menu_entry());
         }
         if has_shop {
             menu.push(("Commerce".to_string(), "market".to_string()));

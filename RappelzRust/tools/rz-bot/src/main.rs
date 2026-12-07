@@ -54,6 +54,9 @@ struct Cli {
     /// Avec --talk : ouvre l'entrepôt du PNJ, y dépose le premier objet du sac et 100 rupees.
     #[arg(long)]
     storage: bool,
+    /// Avec --talk : chez un éleveur, menu d'évolution, première créature proposée, confirmation.
+    #[arg(long)]
+    evolve: bool,
     /// Propose un échange au joueur nommé (premier objet du sac + 50 rupees), jusqu'à la validation.
     #[arg(long)]
     trade_with: Option<String>,
@@ -451,6 +454,10 @@ async fn main() -> Result<()> {
                     w.send(&game::CsChangeSummonName(name.clone())).await?;
                 }
             }
+            gid::TS_SC_SUMMON_EVOLUTION => {
+                let e = game::ScSummonEvolution::from_packet(&p)?;
+                tracing::info!("[évolution] carte {} (créature {}) → forme {} « {} »", e.card_handle, e.summon_handle, e.code, e.name);
+            }
             gid::TS_SC_REMOVE_SUMMON_INFO => tracing::info!("[invocation] fiche retirée : carte {}", game::Handle::<{ gid::TS_SC_REMOVE_SUMMON_INFO }>::from_packet(&p)?.0),
             gid::TS_EQUIP_SUMMON => tracing::info!("[invocation] formation {:?}", game::EquipSummon::from_packet(&p)?.cards),
             gid::TS_SC_UNSUMMON => tracing::info!("[invocation] renvoi de {}", game::Handle::<{ gid::TS_SC_UNSUMMON }>::from_packet(&p)?.0),
@@ -735,7 +742,14 @@ async fn main() -> Result<()> {
                         None
                     }
                 });
-                if cli.storage && d.menu.iter().any(|(_, t)| t.starts_with("open_storage()")) {
+                // Évolution : confirmation, puis choix d'une créature, puis menu.
+                let evolution = ["creature_evolution_confirm(", "creature_evolution(", "creature_evolution_list()"]
+                    .iter()
+                    .find_map(|prefix| d.menu.iter().find(|(_, t)| t.starts_with(prefix)).map(|(_, t)| t.clone()));
+                if let (true, Some(trigger)) = (cli.evolve, evolution) {
+                    tracing::info!("[évolution] choix « {trigger} »");
+                    w.send(&game::CsDialog { trigger }).await?;
+                } else if cli.storage && d.menu.iter().any(|(_, t)| t.starts_with("open_storage()")) {
                     tracing::info!("[entrepôt] choix « open_storage() »");
                     w.send(&game::CsDialog { trigger: "open_storage()".into() }).await?;
                 } else if let Some(trigger) = quest_step {
