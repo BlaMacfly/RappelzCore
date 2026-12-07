@@ -96,6 +96,9 @@ struct Cli {
     /// Répond à une invitation de groupe (INVITE) par `/pjoin id clé`, comme la boîte du client.
     #[arg(long)]
     party_accept: bool,
+    /// Répond à une invitation de guilde (INVITE) par `/gjoin id clé`, comme la boîte du client.
+    #[arg(long)]
+    guild_accept: bool,
     /// Commandes de chat envoyées --late-delay secondes après l'entrée en jeu.
     #[arg(long = "late-cmd")]
     late_cmds: Vec<String>,
@@ -566,6 +569,15 @@ async fn main() -> Result<()> {
                     if cli.party_accept && f.len() >= 5 && f[0] == "INVITE" {
                         let reply = format!("/pjoin {} {}", f[3], f[4]);
                         tracing::info!("[groupe] réponse : {reply}");
+                        w.send(&msg::CsChatRequest { target: String::new(), request_id: 0, chat_type: 0, message: reply }).await?;
+                    }
+                } else if c.sender == "@GUILD" && c.chat_type == 110 {
+                    // Guilde du client SFrame : même forme de texte.
+                    tracing::info!("[guilde] {}", c.message);
+                    let f: Vec<&str> = c.message.split('|').collect();
+                    if cli.guild_accept && f.len() >= 5 && f[0] == "INVITE" {
+                        let reply = format!("/gjoin {} {}", f[3], f[4]);
+                        tracing::info!("[guilde] réponse : {reply}");
                         w.send(&msg::CsChatRequest { target: String::new(), request_id: 0, chat_type: 0, message: reply }).await?;
                     }
                 } else {

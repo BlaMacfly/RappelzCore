@@ -316,8 +316,12 @@ impl Session {
         };
         characters::soft_delete(&ctx.chars, c.guid, self.account_id()).await?;
         // Comme AzerothCore : le personnage supprimé quitte son groupe.
-        let stores = ctx.world.lock().unwrap().party_forget(c.guid);
+        let (stores, guild_stores) = {
+            let mut world = ctx.world.lock().unwrap();
+            (world.party_forget(c.guid), world.guild_forget(c.guid))
+        };
         crate::party::store(&ctx.chars, &stores).await;
+        crate::guild::store(&ctx.chars, &guild_stores).await;
         let left = characters::list_for_account(&ctx.chars, self.account_id()).await?.len();
         auth::update_realm_character_count(&ctx.login, ctx.settings.realm_id, self.account_id(), left as u8).await?;
         tracing::info!("{} : personnage {} supprimé", self.addr, c.name);
@@ -419,7 +423,7 @@ impl Session {
                 skin_color: c.extra_i64("skin_color", c.skin as i64) as u32,
                 name: c.name.clone(),
                 cell_size: s.cell_size,
-                guild_id: 0,
+                guild_id: world.guilds.id_of(c.guid) as i32,
             });
             for (prop, value) in [
                 ("lv", c.level as i64),
@@ -611,6 +615,10 @@ impl Session {
         if let Some(cmd) = rz_proto::party_text::Command::parse(&text) {
             return self.party(cmd.into()).await;
         }
+        // Commandes de guilde du client SFrame (/gcreate, /ginvite, /gjoin…).
+        if let Some(cmd) = rz_proto::guild_text::Command::parse(&text) {
+            return self.guild(cmd.into()).await;
+        }
         if text.starts_with('.') || (text.starts_with('/') && self.gm_level > 0) {
             commands::handle(self, &text[1..]).await?;
             self.send_skill_catalog();
@@ -619,6 +627,7 @@ impl Session {
         let world = self.ctx.world.lock().unwrap();
         match req.chat_type {
             chat_type::PARTY => world.party_chat(handle,&text),
+            chat_type::GUILD => world.guild_chat(handle, &text),
             chat_type::WHISPER => match world.find_by_name(&req.target) {
                 Some(target) => {
                     let packet = msg::ScChat { sender: name, chat_type: chat_type::WHISPER, message: text }.to_packet();

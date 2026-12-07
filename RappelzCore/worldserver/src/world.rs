@@ -191,6 +191,7 @@ pub struct World {
     /// Recharges des objets : (guid du personnage, groupe) → fin (horloge de cast_clock).
     pub(crate) item_cooldowns:HashMap<(u32,u32),u64>,
     pub(crate) parties: crate::party::Parties,
+    pub(crate) guilds: crate::guild::Guilds,
     pub(crate) party_clients: HashSet<u32>,
     pub(crate) party_sent: HashMap<u32,rz_proto::party::ScPartyState>,
     started: Instant,
@@ -246,7 +247,7 @@ impl World {
             })
             .collect();
         let mut world = Self {
-            parties:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(),
             players: HashMap::new(),
             npcs,
@@ -310,6 +311,7 @@ impl World {
         self.players.insert(handle, player);
         self.max_online = self.max_online.max(self.players.len());
         self.party_login(handle);
+        self.guild_login(handle);
     }
 
     /// Retire un joueur et prévient ceux qui le voyaient.
@@ -322,6 +324,7 @@ impl World {
         self.clear_states(handle);
         let p = self.players.remove(&handle)?;
         self.party_logout(p.guid, &p.name);
+        self.guild_logout(p.guid, &p.name);
         self.party_clients.remove(&handle);self.party_sent.remove(&handle);
         self.publish_parties();
         let leave = msg::ScLeave { handle }.to_packet();
@@ -625,6 +628,7 @@ impl World {
         self.send_to(handle, msg::ScProperty { handle, name: "lv".into(), value: level as i64, text: None }.to_packet());
         self.publish_stats(handle);
         self.party_level(handle);
+        self.guild_level(handle);
         true
     }
 
@@ -935,7 +939,7 @@ mod tests {
 
     fn test_world() -> (World, Vec<tokio::sync::mpsc::UnboundedReceiver<RawPacket>>) {
         let mut world = World {
-            parties:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(), players: HashMap::new(), npcs: HashMap::new(), monsters: HashMap::new(),
             next_handle: 3, next_monster_handle: MONSTER_HANDLE_BASE, visibility_distance: 540.0,
             max_online: 0, last_regen: 0, trades: Default::default(), states: Default::default(), spells: Default::default(), summons: Default::default(), ground: Default::default(), loot: Default::default(), casts:HashMap::new(),cast_cooldowns:HashMap::new(),item_cooldowns:HashMap::new(),
@@ -1153,6 +1157,52 @@ mod tests {
         assert_eq!(party_texts(&mut receivers[1])[0],"DESTROY|Fiers|0");
         assert_eq!(party_texts(&mut receivers[0])[0],"LEAVE|Player2|0");
         assert_eq!(world.party_shares(1,100,10),vec![(1,100,10)]);
+    }
+
+    #[test]
+    fn sframe_guild_texts_follow_the_client_protocol() {
+        use crate::guild::Action;
+        let (mut world,mut receivers)=test_world();
+        for p in world.players.values_mut() {p.enter.creature.level=10;}
+        fn guild_texts(rx:&mut tokio::sync::mpsc::UnboundedReceiver<RawPacket>)->Vec<String>{
+            std::iter::from_fn(||rx.try_recv().ok()).filter(|p|p.id==msg::id::TS_SC_CHAT).map(|p|msg::ScChat::from_packet(&p).unwrap())
+                .filter(|c|c.sender=="@GUILD"&&c.chat_type==110).map(|c|c.message).collect()
+        }
+        for rx in &mut receivers {guild_texts(rx);}
+        world.guild_action(1,Action::Create("Fiers".into()));
+        assert_eq!(guild_texts(&mut receivers[0]),["CREATE|Fiers","GINFO|1|Fiers|Player1|0||0|0|","GMEMBER|1|Player1|10|0|7|0|0|0|0|1"]);
+        assert_eq!(world.players[&1].enter.guild_id,1);
+        // Nom déjà pris : code d'erreur affiché par le client.
+        world.guild_action(2,Action::Create("fiers".into()));
+        assert_eq!(guild_texts(&mut receivers[1]),["ALREADY_EXIST"]);
+        world.guild_action(1,Action::Invite("Player2".into()));
+        let t=guild_texts(&mut receivers[1]);
+        let f:Vec<&str>=t[0].split('|').collect();
+        assert_eq!(&f[..4],["INVITE","Player1","Fiers","1"]);
+        let key:u32=f[4].parse().unwrap();
+        world.guild_action(2,Action::Respond{guild:1,key:Some(key)});
+        assert_eq!(guild_texts(&mut receivers[1]),["JOIN|Fiers","GINFO|1|Fiers|Player1|0||0|0|","GMEMBER|1|Player1|10|0|7|0|0|0|0|1","GMEMBER|2|Player2|10|0|1|0|0|0|0|1"]);
+        assert_eq!(guild_texts(&mut receivers[0]),["NEW|Player2","GMEMBER|2|Player2|10|0|1|0|0|0|0|1"]);
+        world.guild_action(1,Action::Notice("Bon jeu | à tous".into()));
+        assert_eq!(guild_texts(&mut receivers[1]),["NOTICE|Bon jeu  à tous"]);
+        world.set_player_level(2,11,1);
+        for rx in &mut receivers {assert!(guild_texts(rx).contains(&"CHANGE_LEVEL|Player2|11".to_string()));}
+        // Seul le chef exclut ; le chef ne quitte pas sa guilde.
+        world.guild_action(2,Action::Kick("Player1".into()));
+        assert_eq!(guild_texts(&mut receivers[1]),["ERROR_PERMISSION"]);
+        world.guild_action(1,Action::Leave);
+        assert_eq!(guild_texts(&mut receivers[0]),["ERROR_PERMISSION"]);
+        world.guild_action(1,Action::Promote("Player2".into()));
+        for rx in &mut receivers {
+            assert_eq!(guild_texts(rx),["PROMOTE|Fiers|Player2","GMEMBER|2|Player2|11|0|7|0|0|0|0|1","GMEMBER|1|Player1|10|0|6|0|0|0|0|1"]);
+        }
+        world.guild_action(1,Action::Leave);
+        assert_eq!(guild_texts(&mut receivers[0]),["LEAVE|Player1"]);
+        assert_eq!(guild_texts(&mut receivers[1]),["LEAVE|Player1"]);
+        assert_eq!(world.players[&1].enter.guild_id,0);
+        world.guild_action(2,Action::Disband);
+        assert_eq!(guild_texts(&mut receivers[1]),["DESTROY|Fiers"]);
+        assert!(world.guilds.by_id(1).is_none()&&world.players[&2].enter.guild_id==0);
     }
 
     fn isolated_session(skills:Option<rz_rappelz::skills::SkillBook>)->(crate::session::Session,tokio::sync::mpsc::UnboundedReceiver<RawPacket>) {

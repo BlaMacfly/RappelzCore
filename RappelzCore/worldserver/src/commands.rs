@@ -22,6 +22,7 @@ const COMMANDS: &[Command] = &[
     Command { name: "online", level: 0, help: ".online — joueurs connectés" },
     Command { name: "save", level: 0, help: ".save — sauvegarde le personnage" },
     Command { name: "party", level: 0, help: ".party create <nom> | invite <joueur> | accept | decline | leave | kick <joueur> | leader <joueur> | share <n> | disband" },
+    Command { name: "guild", level: 0, help: ".guild create <nom> | invite <joueur> | accept | decline | leave | kick <joueur> | leader <joueur> | notice <texte> | disband" },
     Command { name: "server", level: 0, help: ".server info — état du serveur" },
     Command { name: "tele", level: 1, help: ".tele <lieu> — téléportation (game_tele)" },
     Command { name: "go", level: 1, help: ".go <x> <y> [z] — téléportation aux coordonnées" },
@@ -61,6 +62,10 @@ pub async fn handle(session: &mut Session, line: &str) -> Result<()> {
         "party" => match crate::party::Action::from_args(&args[..]) {
             Some(action) => session.party(action).await?,
             None => reply(crate::party::Action::USAGE),
+        },
+        "guild" => match crate::guild::Action::from_args(&args[..]) {
+            Some(action) => session.guild(action).await?,
+            None => reply(crate::guild::Action::USAGE),
         },
         "help" => {
             for c in COMMANDS.iter().filter(|c| c.level <= session.gm_level) {
