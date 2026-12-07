@@ -99,6 +99,10 @@ struct Cli {
     /// Avec --summon : invoque la carte portant cette créature plutôt que la première.
     #[arg(long)]
     summon_code: Option<i32>,
+    /// Avec --summon : utilise « Change-Nom de Créature » (920004 ou 950079) quand la créature apparaît,
+    /// puis répond à la saisie (322) avec ce nom (323).
+    #[arg(long)]
+    rename: Option<String>,
     /// Renvoie la créature dès qu'elle apparaît (TS_CS_SKILL 4002).
     #[arg(long)]
     unsummon: bool,
@@ -318,6 +322,9 @@ async fn main() -> Result<()> {
     let mut used = false;
     // Invocations : handle de créature → handle de carte.
     let mut card_of = std::collections::HashMap::<u32, u32>::new();
+    // Objets du sac par code (pour --rename).
+    let mut bag_by_code = std::collections::HashMap::<i64, u32>::new();
+    let mut rename_asked = false;
     let mut summoning = false;
     let skill = |skill_id: u16, caster: u32, target: u32| game::CsSkill { skill_id, caster, target, x: 0.0, y: 0.0, z: 0.0, layer: 0, skill_level: 1 };
     // Échange : partenaire, verrous et confirmations vus.
@@ -402,6 +409,12 @@ async fn main() -> Result<()> {
                         tracing::info!("[invocation] la créature attaque {m}");
                         w.send(&game::CsAttackRequest { handle: h, target_handle: m }).await?;
                     }
+                    let renamer = [920004i64, 950079].iter().find_map(|c| bag_by_code.get(c).copied());
+                    if let (true, Some(item)) = (cli.rename.is_some() && master == lr.handle && !rename_asked, renamer) {
+                        rename_asked = true;
+                        tracing::info!("[renommage] utilisation de l'objet {item}");
+                        w.send(&game::CsUseItem { item_handle: item, target_handle: 0, parameter: String::new() }).await?;
+                    }
                     if let (true, Some(&card)) = (cli.unsummon && master == lr.handle, card_of.get(&h)) {
                         w.send(&skill(game::summon_skill::UNSUMMON, lr.handle, card)).await?;
                     }
@@ -428,6 +441,14 @@ async fn main() -> Result<()> {
                     cards[0] = a.card_handle;
                     w.send(&game::EquipSummon { open_dialog: 0, cards }).await?;
                     w.send(&skill(game::summon_skill::SUMMON, lr.handle, a.card_handle)).await?;
+                }
+            }
+            gid::TS_SC_SHOW_SUMMON_NAME_CHANGE => {
+                let h = game::Handle::<{ gid::TS_SC_SHOW_SUMMON_NAME_CHANGE }>::from_packet(&p)?.0;
+                tracing::info!("[renommage] saisie du nom ouverte pour la créature {h}");
+                if let Some(name) = &cli.rename {
+                    tracing::info!("[renommage] envoi du nom « {name} »");
+                    w.send(&game::CsChangeSummonName(name.clone())).await?;
                 }
             }
             gid::TS_SC_REMOVE_SUMMON_INFO => tracing::info!("[invocation] fiche retirée : carte {}", game::Handle::<{ gid::TS_SC_REMOVE_SUMMON_INFO }>::from_packet(&p)?.0),
@@ -488,6 +509,7 @@ async fn main() -> Result<()> {
                 let running: Vec<(usize, i32)> = c.cool_time.iter().enumerate().filter(|(_, v)| **v > 0).map(|(i, v)| (i + 1, *v)).collect();
                 tracing::info!("[objet] recharges (groupe, cs) : {running:?}");
             }
+            gid::TS_SC_DESTROY_ITEM => tracing::info!("[objet] {} détruit", game::ScDestroyItem::from_packet(&p)?.0),
             gid::TS_SC_UPDATE_ITEM_COUNT => {
                 let u = game::ScUpdateItemCount::from_packet(&p)?;
                 tracing::info!("[objet] {} : reste {}", u.item_handle, u.count);
@@ -634,6 +656,7 @@ async fn main() -> Result<()> {
                     );
                     if it.wear_position == game::WEAR_NONE {
                         bag.push(it.handle);
+                        bag_by_code.insert(it.code as i64, it.handle);
                     }
                     if cli.use_item.is_some_and(|c| c as i64 == it.code as i64) && !used {
                         used = true;

@@ -19,6 +19,8 @@ pub enum UseEffect {
     State { id: u32, level: u16, duration: u32 },
     /// Paquet : N exemplaires d'un autre objet.
     Unpack { item: u32, count: u32 },
+    /// Option 115, « Change-Nom de Créature » (920004, 950079) : renomme la créature invoquée.
+    RenameSummon,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -50,6 +52,7 @@ fn definition(r: Row<'_>) -> Option<Consumable> {
                 let seconds = u32::try_from(r.int("state_time")).ok().filter(|s| (1..=86_400).contains(s))?;
                 UseEffect::State { id, level, duration: seconds * 100 }
             }
+            115 => UseEffect::RenameSummon,
             94 => UseEffect::Unpack { item: whole(v1)? as u32, count: whole(v2)?.min(100_000) as u32 },
             _ => return None,
         });
@@ -108,6 +111,10 @@ mod tests {
         assert_eq!(book.get(2011110).unwrap().effects, vec![UseEffect::Heal(700), UseEffect::Mana(700)]);
         // 601102 : paquet de 1 000 flèches.
         assert_eq!(book.get(601102).unwrap().effects, vec![UseEffect::Unpack { item: 601001, count: 1000 }]);
+        // 920004 / 950079 : changement de nom de la créature invoquée, sans recharge.
+        for id in [920004, 950079] {
+            assert_eq!((book.get(id).unwrap().effects.as_slice(), book.get(id).unwrap().cooldown), (&[UseEffect::RenameSummon][..], 0));
+        }
         // 491008 (compétence d'apprivoisement, type 5) et 960023 (coloration) : refusés.
         assert!(book.get(491008).is_none() && book.get(960023).is_none());
     }

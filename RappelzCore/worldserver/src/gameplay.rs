@@ -78,6 +78,7 @@ pub fn handles(id: u16) -> bool {
             | gid::TS_CS_TAKE_ITEM
             | gid::TS_EQUIP_SUMMON
             | gid::TS_CS_GET_SUMMON_SETUP_INFO
+            | gid::TS_CS_CHANGE_SUMMON_NAME
     )
 }
 
@@ -288,6 +289,7 @@ impl Session {
                 | gid::TS_CS_STORAGE
                 | gid::TS_CS_TAKE_ITEM
                 | gid::TS_CS_USE_ITEM
+                | gid::TS_CS_CHANGE_SUMMON_NAME
         );
         if touches_bag && self.ctx.world.lock().unwrap().trade_busy(handle) {
             self.ctx.world.lock().unwrap().notify(handle, "Action impossible pendant un échange.");
@@ -372,6 +374,7 @@ impl Session {
             }
             gid::TS_EQUIP_SUMMON => self.set_formation(game::EquipSummon::from_packet(&p)?).await?,
             gid::TS_CS_GET_SUMMON_SETUP_INFO => self.send_formation(),
+            gid::TS_CS_CHANGE_SUMMON_NAME => self.rename_summon(game::CsChangeSummonName::from_packet(&p)?.0).await?,
             gid::TS_CS_CANCEL_ACTION => {
                 let who = game::CsCancelAction::from_packet(&p)?.0;
                 let mut world=self.ctx.world.lock().unwrap();

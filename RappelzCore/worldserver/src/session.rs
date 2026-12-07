@@ -24,6 +24,8 @@ pub struct InGame {
     pub quests: crate::quests::QuestLog,
     /// Créatures liées aux cartes possédées (`character_pet`).
     pub pets: Vec<rz_database::pets::Pet>,
+    /// Renommage ouvert par 322 : (objet « Change-Nom de Créature », carte de la créature invoquée).
+    pub rename_ticket: Option<(u32, u32)>,
 }
 
 pub struct Session {
@@ -478,7 +480,7 @@ impl Session {
         if !s.motd.is_empty() {
             ctx.world.lock().unwrap().notify(handle, &s.motd);
         }
-        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new() });
+        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new(), rename_ticket: None });
         self.events_rx = Some(events_rx);
         self.send_initial_state();
         self.sync_pets().await?;

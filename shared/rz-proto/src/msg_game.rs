@@ -57,6 +57,7 @@ pub mod id {
     pub const TS_EQUIP_SUMMON: u16 = 303;
     pub const TS_SC_UNSUMMON: u16 = 305;
     pub const TS_SC_TAMING_INFO: u16 = 310;
+    pub const TS_SC_SHOW_SUMMON_NAME_CHANGE: u16 = 322;
     pub const TS_CS_CHANGE_SUMMON_NAME: u16 = 323;
     pub const TS_CS_GET_SUMMON_SETUP_INFO: u16 = 324;
     pub const TS_SC_OPEN_STORAGE: u16 = 211;
@@ -518,6 +519,9 @@ impl<const I: u16> Message for Handle<I> {
 }
 
 pub type ScDestroyItem = Handle<{ id::TS_SC_DESTROY_ITEM }>;
+/// TS_SC_SHOW_SUMMON_NAME_CHANGE (322), 11 octets [O] : `+7 u32` handle de la créature invoquée ; ouvre
+/// la saisie du nouveau nom (FUN_00a2b3b0, FUN_00760c80).
+pub type ScShowSummonNameChange = Handle<{ id::TS_SC_SHOW_SUMMON_NAME_CHANGE }>;
 pub type CsContact = Handle<{ id::TS_CS_CONTACT }>;
 pub type CsCancelAction = Handle<{ id::TS_CS_CANCEL_ACTION }>;
 pub type CsTargeting = Handle<{ id::TS_CS_TARGETING }>;
@@ -1898,6 +1902,7 @@ mod tests {
         assert_eq!(size_of(&e), 32);
         roundtrip(&e);
         assert_eq!(size_of(&CsChangeSummonName("A".into())), 26);
+        assert_eq!(size_of(&Handle::<{ id::TS_SC_SHOW_SUMMON_NAME_CHANGE }>(0x3000_0001)), 11);
         assert_eq!(size_of(&CsGetSummonSetupInfo(1)), 8);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_REMOVE_SUMMON_INFO }>(1)), 11);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_UNSUMMON }>(1)), 11);

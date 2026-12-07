@@ -57,7 +57,7 @@ Evidence IDs REA principaux :
 | (sans nom TM_) | 311 | S→C | 11 | +7 u32 | écrit directement dans `[DAT_00ed0998]+0x11f4` (pas d'objet SMSG) [O] ; sens [?] |
 | TS_SC_MOUNT_SUMMON | 320 | S→C | **24** | +7 u32 handle (cavalier) ; +0xb u32 summon_handle ; +0xf f32 x ; +0x13 f32 y ; +0x17 u8 success | kind 0x4d → FUN_006afa10 (monde) + message 0x168 si joueur local [O] |
 | TS_SC_UNMOUNT_SUMMON | 321 | S→C | 16 | +7 u32 handle ; +0xb u32 summon_handle ; +0xf u8 flag | kind 0x4e → FUN_006b0e70 + message 0x169 si joueur local [O] ; `flag` non lu par ces deux handlers |
-| TS_SC_SHOW_SUMMON_NAME_CHANGE | 322 | S→C | 11 | +7 u32 handle | kind 0x67 ; consommateur non identifié (ouverture de la saisie de nom [D]) |
+| TS_SC_SHOW_SUMMON_NAME_CHANGE | 322 | S→C | 11 | +7 u32 summon_handle | kind 0x67 → FUN_00760c80 : ouvre la saisie du nouveau nom (§15) [O] |
 | TS_CS_CHANGE_SUMMON_NAME | 323 | C→S | **26** | +7 char[19] name (sans handle) | FUN_006d2e60 kind 0x46d (0x6d634c) et FUN_006d09a0 [O] |
 | TS_CS_GET_SUMMON_SETUP_INFO | 324 | C→S | **8** | +7 u8 = 1 si la fenêtre 0x2c n'est pas ouverte (FUN_009b68a0(0x2c) == 0) | FUN_006d2e60 kind 0x3a, chaîne `req_summon_formation` (0x6d3601) [O] ; réponse attendue : 303 [D] |
 | TS_CS_SUMMON_CARD_SKILL_LIST | 452 | C→S | 11 | +7 u32 handle (carte [D]) | FUN_006d2e60 kind 0x4e1 (0x6d6490) et FUN_006d0940 [O] |
@@ -276,7 +276,8 @@ Autres tables mesurées (non analysées côté client) [O mesure] : db_creaturee
 - **Montée de niveau** : EXP_UPDATE (1003) puis LEVEL_UPDATE (1002) avec summon_handle ; barre d'EXP recalculée
   depuis db_summonexp (§8). **Évolution** : S→C **307** (card_handle, summon_handle, nouveau name/code) ;
   envoyer aussi 301 avec le nouveau code pour mettre la fiche à jour, et un nouvel ENTER si invoquée.
-- **Renommer** : S→C 322 (handle) → C→S 323 (`name[19]`) → S→C 301 avec le nouveau nom.
+- **Renommer** : objet « Change-Nom de Créature » → S→C 322 (summon_handle) → C→S 323 (`name[19]`) → S→C 301 avec le
+  nouveau nom (§15).
 - **Suppression d'une carte** : S→C 302 (card_handle) puis retrait d'inventaire.
 
 ## 10. Limites / inconnues
@@ -342,8 +343,8 @@ deux joueurs : 302 chez l'un, 301 chez l'autre, `character_pet.owner` modifié. 
 d'origine.**
 
 Restent à faire : combat et EXP des créatures, statistiques réelles (PV/PM provisoires tirés du niveau, pleins à
-chaque invocation), évolution (307), renommage (322/323), monture (320/321), équipement de créature, familiers
-(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
+chaque invocation), évolution (307), monture (320/321), équipement de créature, familiers
+(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. Le renommage (322/323) est fait : §15. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
 `skill_protocol.md` §14.
 
 ## 13. Créature pilotée par le client — combat (2026-11-26)
@@ -423,3 +424,57 @@ Validation (MariaDB de test isolée) : Yéti de niveau 30 (EXP 1 500 000 posée 
 joueur et à la créature (1 500 073), niveau recalculé à 36 depuis cette EXP, sauvegardé dans `character_pet`. Tests unitaires : niveaux
 depuis l'EXP cumulée, plafond, récompense qui désigne la créature.
 **Non vérifié : client graphique d'origine** (barre, effet 8001, jauge de PV).
+
+## 15. Renommage de la créature invoquée (2026-12-07)
+
+### 15.1 Constats
+
+- **Objet** : 920004 « Change-Nom de Créature » et 950079 (même objet, non échangeable). Type 3, groupe 99, sans recharge,
+  info-bulle « Permet de changer le nom de la créature actuellement invoquée. ». Leur `opt_type_0` vaut **115**, et aucun autre
+  objet n'a cette option [O, données].
+- **322 = +7 u32 summon_handle**, 11 octets [O]. FUN_00a2b3b0 copie le handle dans SMSG_SUMMON_NAME_CHANGE (kind 0x67, +0x13).
+- **Saisie** [O] : FUN_00760c80 (fenêtre de créature), kind 0x67.
+  - Exige le personnage local (FUN_009ee690).
+  - Cherche la fiche par **summon_handle** : FUN_007104d0 renvoie fiche+0x20, avec le nom en +0x2c et le code en +0x44.
+  - Ouvre SIMSG_UI_REQ_INPUTTEXT : id 0xea, titre 6784 « Changement de nom de créature », texte 6434 (évolution et nom
+    actuel), **18 caractères au plus** (0x12).
+- **Envoi** [O] : au retour de la saisie (kind 0x42e), un nom de 1 à 18 caractères part en 323 (kind 0x46d, FUN_006d09a0). Sinon
+  le client affiche le texte 128 « Ce nom est invalide. ».
+- FUN_0077ec10 ouvre la même saisie (0xea) depuis un autre élément d'interface, sans 322. Son déclencheur n'a pas été suivi [?].
+- **Mise à jour du nom** [O] :
+  - 301 pour une fiche connue : FUN_0070ffd0 retrouve la fiche par summon_handle (FUN_00710910) et réécrit sur place le nom
+    (+0x4c), le code, le niveau et le handle de carte.
+  - Le gestionnaire (FUN_006d2e60, cas 0x23) ajoute en plus une entrée de 0x28 octets à sa liste par carte, **en double**.
+  - 302 (cas 0x24) retire toutes les entrées de la carte, appelle un virtuel +0x78 avec le summon_handle, puis détruit la fiche
+    (FUN_007102f0). Ce n'est donc pas une simple mise à jour.
+  - À l'ENTER de la créature, FUN_006c67b0 parcourt cette liste : une entrée en double y est traitée deux fois [D].
+- **Textes** : 117 « Ce nom de créature est trop court. », 128 « Ce nom est invalide. », 132 « La créature a été renommée et
+  s'appelle désormais : … ». Aucun lecteur client de 117 ou 132 n'a été trouvé : ni TS_SC_RESULT (FUN_006cf6b0 ne traite pas 323),
+  ni texte `@PARTY` (FUN_008d13a0).
+
+### 15.2 Implémentation RappelzCore
+
+| Étape | Choix |
+|---|---|
+| Utilisation de l'objet (253) | option 115 → `UseEffect::RenameSummon`. Il faut une créature invoquée ; sinon refus (253 ACCESS_DENIED et message). Le serveur mémorise (objet, carte) et envoie 322. **Rien n'est consommé** à ce stade |
+| Nom (323) | ticket à usage unique. Contrôles : objet toujours dans le sac, même créature toujours invoquée, nom de 2 à 18 caractères alphanumériques et 18 octets encodés au plus (minimum 2 comme `MinPetName` d'AzerothCore) [D]. Refus : TS_SC_RESULT(323, INVALID_TEXT) et texte 117 ou 128 en message serveur ; l'objet est gardé |
+| Succès | `character_pet.name` et `renamed = 1` (comme le renommage de familier d'AzerothCore), **puis** consommation de l'objet ; 301 avec le nouveau nom (pas 302 + 301) ; texte 132 en message serveur ; l'entité du monde prend le nouveau nom pour les prochains ENTER |
+
+Validation (MariaDB de test isolée, `rz-bot --summon --summon-code 2901 --rename <nom>`) :
+- objet utilisé sans créature invoquée : refus, objet gardé ;
+- « A » : 322, puis refus « trop court » ; « Loup<3 » : refus « invalide » ; l'objet reste dans le sac à chaque refus ;
+- « Médor » : objet détruit, 301 « Médor », `character_pet` = Médor avec `renamed` = 1, fiche correcte après reconnexion ;
+- nouvelle invocation : ENTER « Médor », puis renommage en « Rex » avec un second objet.
+
+**Non vérifié** :
+- le client graphique d'origine : saisie, effet de l'entrée en double, nom au-dessus de la créature ;
+- l'affichage chez les autres joueurs qui voient déjà la créature : ils n'ont le nouveau nom qu'au prochain ENTER [D].
+
+| Contenu | Evidence ID |
+|---|---|
+| 322 : FUN_00a2b3b0 | `ev_5b63212b8d1782b00dd6b2eb62e556526b5af3f5bc6f6d8b09bb1c28f3a32ff9` |
+| Fenêtre de créature FUN_00760c80 (kinds 0x67, 0x42e, 99) | `ev_780ba2c3d95d88a531839f0a38232ed76766a01c0b000b151d739383126eb76f` |
+| Recherches de fiche FUN_007104d0 / FUN_00710910, personnage local FUN_009ee690 | `ev_cfe5d0eac527aea628667498b5759f07220bb02a4fe512829efb50ec247d78b5` |
+| 301 sur une fiche connue FUN_0070ffd0 ; destruction FUN_007102f0 | `ev_004639579674478fa1c193b04cc34e4996b42d5fa9204f38ed6db194d50933bc` / `ev_a472e85f8375de7fd66744303a45804a3075da9cad85fd1932f99d576ca70188` |
+| Gestionnaire FUN_006d2e60 (cas 0x23 / 0x24 / 0x46d) | `ev_451b36618809eaf0385248ac1b6051152070e7fc39a112567f11c8893bca18c5` |
+| ENTER de la créature FUN_006c67b0 ; autre ouverture de la saisie FUN_0077ec10 | `ev_73273a4c38f5ca79d10bf0f9a8ce9c1ea4524b6cedc3e2f0c1be0a55a1b32d03` / `ev_2cc8f4481bb85b6345ad2fd09f6951a9881d99293789e4c5b2d248e70b7c2eb5` |

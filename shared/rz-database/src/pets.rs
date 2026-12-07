@@ -81,6 +81,12 @@ pub async fn transfer(db: &MySqlPool, card: u32, owner: u32) -> Result<()> {
     Ok(())
 }
 
+/// Nouveau nom (objet « Change-Nom de Créature ») ; `renamed` comme le renommage de familier d'AzerothCore.
+pub async fn rename(db: &MySqlPool, card: u32, name: &str) -> Result<()> {
+    sqlx::query("UPDATE character_pet SET name = ?, renamed = 1 WHERE id = ?").bind(name).bind(card).execute(db).await?;
+    Ok(())
+}
+
 /// Enregistre la formation complète (carte, emplacement) en une transaction.
 pub async fn save_formation(db: &MySqlPool, owner: u32, slots: &[(u32, u8)]) -> Result<()> {
     let mut tx = db.begin().await?;

@@ -92,6 +92,10 @@ impl Session {
             return Ok(Err("Objet introuvable."));
         };
         let Some(item) = ctx.data.consumables.get(it.entry) else { return Ok(Err("Cet objet ne peut pas encore être utilisé.")) };
+        // « Change-Nom de Créature » : consommé seulement quand le nom (323) est accepté.
+        if item.effects.contains(&UseEffect::RenameSummon) {
+            return Ok(self.offer_rename(it.guid));
+        }
         // Effets sur soi seulement (target = soi, ou 0).
         if req.target_handle != handle && req.target_handle != 0 {
             return Ok(Err("Cible non prise en charge."));
