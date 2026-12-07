@@ -346,6 +346,10 @@ impl Session {
             }
             gid::TS_CS_ATTACK_REQUEST => {
                 let req = game::CsAttackRequest::from_packet(&p)?;
+                if req.handle == handle && self.refuse_if_riding(handle) {
+                    self.send(&game::ScCantAttack { attacker: handle, target: req.target_handle, reason: 1 });
+                    return Ok(());
+                }
                 let mut world = self.ctx.world.lock().unwrap();
                 // La créature du joueur attaque avec son propre handle.
                 if req.handle == handle {
@@ -369,6 +373,10 @@ impl Session {
             }
             gid::TS_CS_SKILL => {
                 let req = game::CsSkill::from_packet(&p)?;
+                if crate::mount::forbidden_skill(req.skill_id) && self.refuse_if_riding(handle) {
+                    self.send(&rz_proto::msg::ScResult { request: gid::TS_CS_SKILL, result: rz_proto::msg::result::ACCESS_DENIED, value: 0 });
+                    return Ok(());
+                }
                 match self.ctx.data.spells.quote(u32::from(req.skill_id), req.skill_level) {
                     Some(quote) => self.cast_spell(&req, quote),
                     None => self.cast_skill(req),

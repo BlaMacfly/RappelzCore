@@ -109,6 +109,10 @@ struct Cli {
     /// Renvoie la créature dès qu'elle apparaît (TS_CS_SKILL 4002).
     #[arg(long)]
     unsummon: bool,
+    /// Avec --summon : monte la créature dès qu'elle apparaît (`/mount_creature`, comme le bouton du
+    /// client), puis se déplace une fois monté. Descendre : `--late /unmount_creature`.
+    #[arg(long)]
+    mount: bool,
     /// Jette au sol le premier objet du sac (TS_CS_DROP_ITEM).
     #[arg(long)]
     drop: bool,
@@ -328,6 +332,7 @@ async fn main() -> Result<()> {
     // Objets du sac par code (pour --rename).
     let mut bag_by_code = std::collections::HashMap::<i64, u32>::new();
     let mut rename_asked = false;
+    let mut mount_asked = false;
     let mut summoning = false;
     let skill = |skill_id: u16, caster: u32, target: u32| game::CsSkill { skill_id, caster, target, x: 0.0, y: 0.0, z: 0.0, layer: 0, skill_level: 1 };
     // Échange : partenaire, verrous et confirmations vus.
@@ -418,6 +423,11 @@ async fn main() -> Result<()> {
                         tracing::info!("[renommage] utilisation de l'objet {item}");
                         w.send(&game::CsUseItem { item_handle: item, target_handle: 0, parameter: String::new() }).await?;
                     }
+                    if cli.mount && master == lr.handle && !mount_asked {
+                        mount_asked = true;
+                        tracing::info!("[monture] envoi de /mount_creature");
+                        w.send(&msg::CsChatRequest { target: String::new(), request_id: 0, chat_type: 0, message: "/mount_creature".into() }).await?;
+                    }
                     if let (true, Some(&card)) = (cli.unsummon && master == lr.handle, card_of.get(&h)) {
                         w.send(&skill(game::summon_skill::UNSUMMON, lr.handle, card)).await?;
                     }
@@ -453,6 +463,19 @@ async fn main() -> Result<()> {
                     tracing::info!("[renommage] envoi du nom « {name} »");
                     w.send(&game::CsChangeSummonName(name.clone())).await?;
                 }
+            }
+            gid::TS_SC_MOUNT_SUMMON => {
+                let m = game::ScMountSummon::from_packet(&p)?;
+                tracing::info!("[monture] {} monte {} en ({:.0}, {:.0}), succès {}", m.handle, m.summon_handle, m.x, m.y, m.success);
+                // Pas de déplacement avec --unsummon : il annulerait l'incantation de 4002.
+                if cli.mount && !cli.unsummon && m.handle == lr.handle && m.success == 1 {
+                    let points = vec![MovePoint { x: m.x + 60.0, y: m.y }];
+                    w.send(&msg::CsMoveRequest { handle: lr.handle, x: m.x, y: m.y, cur_time: 0, speed_sync: false, points }).await?;
+                }
+            }
+            gid::TS_SC_UNMOUNT_SUMMON => {
+                let u = game::ScUnmountSummon::from_packet(&p)?;
+                tracing::info!("[monture] {} descend de {}", u.handle, u.summon_handle);
             }
             gid::TS_SC_SUMMON_EVOLUTION => {
                 let e = game::ScSummonEvolution::from_packet(&p)?;
@@ -621,7 +644,13 @@ async fn main() -> Result<()> {
                     tracing::info!("[entrepôt] rupees stockées : {}", pr.value);
                 }
             }
-            id::TS_SC_MOVE => moves += 1,
+            id::TS_SC_MOVE => {
+                moves += 1;
+                let m = msg::ScMove::from_packet(&p)?;
+                if cli.mount && m.handle == lr.handle {
+                    tracing::info!("[monture] déplacement du joueur à la vitesse {}", m.speed);
+                }
+            }
             id::TS_SC_CHAT_LOCAL => chats.push(msg::ScChatLocal::from_packet(&p)?.message),
             id::TS_SC_CHAT => {
                 let c = msg::ScChat::from_packet(&p)?;

@@ -512,10 +512,14 @@ impl World {
                 }
             }
             let player = &self.players[&handle];
-            for &h in now_visible.difference(&player.visible) {
+            let fresh: Vec<u32> = now_visible.difference(&player.visible).copied().collect();
+            for &h in &fresh {
                 for p in self.enter_packets(h, now) {
                     outgoing.push((handle, p));
                 }
+            }
+            for p in self.mount_links(handle, &now_visible, &fresh, now) {
+                outgoing.push((handle, p));
             }
             for &h in player.visible.difference(&now_visible) {
                 outgoing.push((handle, msg::ScLeave { handle: h }.to_packet()));
@@ -873,6 +877,7 @@ impl World {
                 (p.dead_since, p.attack_target) = (Some(now), None);
                 let _ = p.events.send(WorldEvent::Died);
                 self.monsters.get_mut(&mh).unwrap().target = None;
+                self.dismount(target);
             }
         }
     }
@@ -1884,6 +1889,58 @@ mod tests {
         assert!(world.summon(1, &pet, 150.0, 24.0));
         world.remove_player(1);
         assert!(world.summons.is_empty());
+    }
+
+    #[test]
+    fn mount_links_rider_and_creature_until_dismount() {
+        let (mut world, mut receivers) = test_world();
+        let pet = rz_database::pets::Pet { card: 5, entry: 1001, level: 3, exp: 0, name: "Ornitho".into(), slot: 0 };
+        let h = crate::summons::summon_handle(5);
+        assert!(world.summon(1, &pet, 150.0, 24.0));
+        world.update_visibility();
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        assert!(!world.mount(2, h, 200), "pas sa créature");
+        assert!(world.mount(1, h, 200) && !world.mount(1, h, 200));
+        assert_eq!((world.mount_of(1), world.riding_speed(1), world.players[&1].move_speed), (Some(h), Some(200), 200));
+        // 320 au cavalier et à l'observateur, avec la position du cavalier.
+        for rx in &mut receivers {
+            let m = std::iter::from_fn(|| rx.try_recv().ok()).find(|p| p.id == game::ScMountSummon::ID)
+                .map(|p| game::ScMountSummon::from_packet(&p).unwrap()).expect("320");
+            assert_eq!((m.handle, m.summon_handle, m.x, m.y, m.success), (1, h, 0.0, 0.0, 1));
+        }
+        // La monture reste sous son cavalier et ne combat pas.
+        world.players.get_mut(&1).unwrap().motion = Motion::at(300.0, 40.0);
+        let now = world.now();
+        world.tick_summons(now);
+        assert_eq!(world.summons[&h].motion.position(now), (300.0, 40.0));
+        let monster = test_monster(&mut world);
+        assert!(!world.summon_attack(1, h, monster));
+        // Un observateur qui les découvre reçoit les ENTER puis le lien, sans animation (success 0).
+        world.players.get_mut(&2).unwrap().visible.clear();
+        world.update_visibility();
+        let ids: Vec<(u16, Option<game::ScMountSummon>)> = std::iter::from_fn(|| receivers[1].try_recv().ok())
+            .map(|p| (p.id, (p.id == game::ScMountSummon::ID).then(|| game::ScMountSummon::from_packet(&p).unwrap()))).collect();
+        let links: Vec<_> = ids.iter().filter_map(|(_, m)| m.clone()).collect();
+        assert_eq!(links.len(), 1);
+        assert_eq!((links[0].handle, links[0].summon_handle, links[0].success), (1, h, 0));
+        let enters = ids.iter().filter(|(id, _)| *id == msg::ScEnter::ID).count();
+        assert!(enters >= 2 && ids.iter().position(|(_, m)| m.is_some()) > ids.iter().position(|(id, _)| *id == msg::ScEnter::ID));
+        // Renvoi : 321 avant 305, vitesse rendue.
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        assert!(world.unsummon(h));
+        let ids: Vec<u16> = std::iter::from_fn(|| receivers[0].try_recv().ok()).map(|p| p.id).collect();
+        let unmount = ids.iter().position(|&i| i == game::ScUnmountSummon::ID).expect("321");
+        assert!(unmount < ids.iter().position(|&i| i == game::id::TS_SC_UNSUMMON).expect("305"));
+        assert_eq!((world.mount_of(1), world.riding_speed(1), world.players[&1].move_speed), (None, None, 120));
+        // Monture tuée : le cavalier tombe.
+        assert!(world.summon(1, &pet, 150.0, 24.0));
+        assert!(world.mount(1, h, 200));
+        let now = world.now();
+        world.hit_summon(monster, h, 1_000_000, 150, now);
+        assert_eq!(world.summons[&h].hp, 0);
+        assert_eq!(world.mount_of(1), None);
+        assert!(!world.dismount(1));
+        assert!(!world.mount(1, h, 200), "créature morte");
     }
 
     #[test]

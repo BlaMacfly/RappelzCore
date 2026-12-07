@@ -23,9 +23,26 @@ pub struct CreatureDef {
     pub walk_speed: i32,
     pub run_speed: i32,
     pub attack_range: i32,
+    /// `is_riding_only` (+0x041) : 0 pas de monture, 1 monture seule (Ornitho, Lydian…), 2 monture qui
+    /// combat aussi (dragons, licornes) [O valeurs, D sens].
+    pub riding_only: i8,
+    /// Vitesses de monture (+0x039 / +0x03d) : le client ne les lit pas, le serveur s'en sert [D].
+    pub riding_walk_speed: i32,
+    pub riding_run_speed: i32,
 }
 
 impl CreatureDef {
+    /// Le client refuse de monter une créature dont `is_riding_only` < 1 (FUN_006c6b20, texte 0x177) [O].
+    pub fn rideable(&self) -> bool {
+        self.riding_only >= 1
+    }
+
+    /// Vitesse du cavalier : la plus grande des deux colonnes, dont l'ordre varie selon les fiches
+    /// (Ornitho 80 / 200, dragon 280 / 100) [D].
+    pub fn riding_speed(&self) -> i32 {
+        self.riding_walk_speed.max(self.riding_run_speed)
+    }
+
     /// Niveau maximal par stade, d'après la ferme à créatures du client (60 / 115 / 150) [O].
     pub fn max_level(&self) -> u16 {
         match self.form {
@@ -71,6 +88,9 @@ impl CreatureBook {
                 walk_speed: r.int("walk_speed"),
                 run_speed: r.int("run_speed"),
                 attack_range: r.int("attack_range"),
+                riding_only: r.int("is_riding_only").clamp(-128, 127) as i8,
+                riding_walk_speed: r.int("riding_walk_speed"),
+                riding_run_speed: r.int("riding_run_speed"),
             });
         }
         Self { creatures }
@@ -105,6 +125,9 @@ mod tests {
         assert_eq!([0u8, 1, 2, 3].map(|form| CreatureDef { form, ..Default::default() }.max_level()), [60, 60, 115, 150]);
         let at = |form, evolve_target| CreatureDef { form, evolve_target, ..Default::default() }.evolve_level();
         assert_eq!([at(1, 2), at(2, 3), at(3, 0), at(1, 0), at(0, 5)], [Some(50), Some(100), None, None, None]);
+        let mount = |riding_only, riding_walk_speed, riding_run_speed| CreatureDef { riding_only, riding_walk_speed, riding_run_speed, ..Default::default() };
+        assert_eq!([mount(0, 50, 100), mount(1, 80, 200), mount(2, 280, 100), mount(-1, 0, 0)].map(|c| (c.rideable(), c.riding_speed())),
+            [(false, 100), (true, 200), (true, 280), (false, 0)]);
     }
 
     /// Vraies tables converties, si présentes (non publiées).
@@ -121,5 +144,12 @@ mod tests {
         assert!(book.creatures.values().filter(|c| c.evolve_target > 0).all(|c| book.get(c.evolve_target).unwrap().form == c.form + 1));
         let wolf = book.get(2901).unwrap();
         assert_eq!((wolf.form, wolf.evolve_target, wolf.evolve_level()), (1, 2902, Some(50)));
+        // Montures : 23 « monture seule », 13 qui combattent aussi ; le loup n'en est pas une.
+        assert_eq!(book.creatures.values().filter(|c| c.riding_only == 1).count(), 23);
+        assert_eq!(book.creatures.values().filter(|c| c.riding_only == 2).count(), 13);
+        assert!(!wolf.rideable());
+        let ornitho = book.get(1001).unwrap();
+        assert_eq!((ornitho.rideable(), ornitho.riding_speed()), (true, 200));
+        assert_eq!(book.get(2703).map(|c| (c.riding_only, c.riding_speed())), Some((2, 280)));
     }
 }

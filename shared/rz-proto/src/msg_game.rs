@@ -58,6 +58,8 @@ pub mod id {
     pub const TS_SC_UNSUMMON: u16 = 305;
     pub const TS_SC_SUMMON_EVOLUTION: u16 = 307;
     pub const TS_SC_TAMING_INFO: u16 = 310;
+    pub const TS_SC_MOUNT_SUMMON: u16 = 320;
+    pub const TS_SC_UNMOUNT_SUMMON: u16 = 321;
     pub const TS_SC_SHOW_SUMMON_NAME_CHANGE: u16 = 322;
     pub const TS_CS_CHANGE_SUMMON_NAME: u16 = 323;
     pub const TS_CS_GET_SUMMON_SETUP_INFO: u16 = 324;
@@ -1285,6 +1287,47 @@ impl Message for ScSummonEvolution {
     }
 }
 
+/// TS_SC_MOUNT_SUMMON (320), 24 octets [O] : le cavalier monte sa créature. Si les deux objets sont
+/// présents, le client les lie et, si `success`, les pose en `(x, y)` ; sinon le lien attend leur
+/// ENTER (FUN_006afa10). Joueur local et `success` : texte 0x168 (docs/re/summon_protocol.md §17).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScMountSummon {
+    pub handle: u32,
+    pub summon_handle: u32,
+    pub x: f32,
+    pub y: f32,
+    pub success: u8,
+}
+
+impl Message for ScMountSummon {
+    const ID: u16 = id::TS_SC_MOUNT_SUMMON;
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.handle).u32(self.summon_handle).f32(self.x).f32(self.y).u8(self.success);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { handle: r.u32()?, summon_handle: r.u32()?, x: r.f32()?, y: r.f32()?, success: r.u8()? })
+    }
+}
+
+/// TS_SC_UNMOUNT_SUMMON (321), 16 octets [O] : le cavalier descend (FUN_006b0e70, texte 0x169 pour le
+/// joueur local). `flag` n'est pas lu par le client.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScUnmountSummon {
+    pub handle: u32,
+    pub summon_handle: u32,
+    pub flag: u8,
+}
+
+impl Message for ScUnmountSummon {
+    const ID: u16 = id::TS_SC_UNMOUNT_SUMMON;
+    fn write(&self, w: &mut Writer) {
+        w.u32(self.handle).u32(self.summon_handle).u8(self.flag);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { handle: r.u32()?, summon_handle: r.u32()?, flag: r.u8()? })
+    }
+}
+
 /// TS_CS_CHANGE_SUMMON_NAME (323), 26 octets [O] : `+7 char[19] name`, sans handle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsChangeSummonName(pub String);
@@ -1928,6 +1971,14 @@ mod tests {
         assert_eq!(size_of(&e), 38);
         roundtrip(&e);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_SHOW_SUMMON_NAME_CHANGE }>(0x3000_0001)), 11);
+        let m = ScMountSummon { handle: 7, summon_handle: 0x3000_0003, x: 8330.0, y: 7167.5, success: 1 };
+        assert_eq!(size_of(&m), 24);
+        roundtrip(&m);
+        let bytes = m.to_packet().to_bytes();
+        assert_eq!((&bytes[0x0b..0x0f], &bytes[0x0f..0x13], bytes[0x17]), (&0x3000_0003u32.to_le_bytes()[..], &8330f32.to_le_bytes()[..], 1));
+        let u = ScUnmountSummon { handle: 7, summon_handle: 0x3000_0003, flag: 0 };
+        assert_eq!(size_of(&u), 16);
+        roundtrip(&u);
         assert_eq!(size_of(&CsGetSummonSetupInfo(1)), 8);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_REMOVE_SUMMON_INFO }>(1)), 11);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_UNSUMMON }>(1)), 11);

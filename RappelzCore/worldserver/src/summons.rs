@@ -4,7 +4,8 @@
 //!
 //! Socle actuel : fiches (301), formation (303/324), invoquer, renvoyer, suivi du maître,
 //! visibilité, combat, EXP. L'incantation de 4001 / 4002 est dans `spells.rs`, le renommage dans
-//! `rename.rs`, l'évolution dans `evolution.rs`. Pas encore : compétences de créature, monture, équipement.
+//! `rename.rs`, l'évolution dans `evolution.rs`, la monture dans `mount.rs`. Pas encore : compétences de
+//! créature, équipement.
 //!
 //! Le client pilote lui-même sa créature (docs/re/summon_protocol.md §13) : attaque, déplacement
 //! et annulation arrivent avec le handle de la créature. Le serveur ne la déplace que tant que le
@@ -72,6 +73,8 @@ pub struct SummonEntity {
     dead_since: Option<u32>,
     /// PV/PM à renvoyer : un 1003 peut fausser la jauge de PV environ 2 s plus tard (§14) [D].
     vitals_again: Option<u32>,
+    /// Montée par son maître (`mount.rs`).
+    pub ridden: Option<crate::mount::Ridden>,
 }
 
 impl World {
@@ -131,6 +134,7 @@ impl World {
                 client_driven: false,
                 dead_since: None,
                 vitals_again: None,
+                ridden: None,
             },
         );
         self.update_visibility();
@@ -139,6 +143,8 @@ impl World {
 
     /// Fait disparaître une créature : 305 puis LEAVE pour tous ceux qui la voyaient.
     pub fn unsummon(&mut self, handle: u32) -> bool {
+        // Le cavalier descend avant que la créature ne disparaisse (321 puis 305).
+        self.unmount(handle);
         if self.summons.remove(&handle).is_none() {
             return false;
         }
@@ -196,7 +202,8 @@ impl World {
         let ok = self.own_summon(master, handle)
             && self.monsters.get(&target).is_some_and(|m| m.alive())
             && self.can_see(master, target, now)
-            && self.summons[&handle].layer == 0;
+            && self.summons[&handle].layer == 0
+            && self.summons[&handle].ridden.is_none();
         if let Some(s) = self.summons.get_mut(&handle) {
             s.attack_target = ok.then_some(target);
         }
@@ -215,7 +222,8 @@ impl World {
     /// TS_CS_MOVE_REQUEST avec le handle d'une créature.
     pub(crate) fn summon_move(&mut self, master: u32, req: msg::CsMoveRequest) {
         let now = self.now();
-        if !self.own_summon(master, req.handle) || req.points.len() > 64 || self.control(req.handle).no_move {
+        let ridden = self.summons.get(&req.handle).is_some_and(|s| s.ridden.is_some());
+        if !self.own_summon(master, req.handle) || ridden || req.points.len() > 64 || self.control(req.handle).no_move {
             return;
         }
         let s = self.summons.get_mut(&req.handle).unwrap();
@@ -328,6 +336,7 @@ impl World {
     }
 
     fn summon_dies(&mut self, h: u32, now: u32) {
+        self.mount_died(h);
         self.clear_states(h);
         if let Some(s) = self.summons.get_mut(&h) {
             (s.dead_since, s.attack_target) = (Some(now), None);
@@ -354,6 +363,13 @@ impl World {
                 self.send_to(master, packet);
             }
             let s = &self.summons[&h];
+            // Montée : elle reste sous son cavalier, sans paquet de déplacement (le client les lie).
+            if s.ridden.is_some() {
+                let (motion, layer) = (p.motion.clone(), p.layer);
+                let s = self.summons.get_mut(&h).unwrap();
+                (s.motion, s.layer) = (motion, layer);
+                continue;
+            }
             if let Some(t) = s.dead_since {
                 if now.saturating_sub(t) >= DEATH_DELAY {
                     self.unsummon(h);

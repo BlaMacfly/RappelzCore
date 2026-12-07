@@ -176,8 +176,8 @@ summon_handle de la fiche, `master_handle` = joueur) ; pour 4002, UNSUMMON (305)
 
 ## 6. Monture [O sauf mention]
 
-- Commandes de discussion `/mount_creature` et `/unmount_creature` (chaînes 0xd62c40 / 0xd62c50) ; chemin
-  d'envoi non suivi [?].
+- Commandes de discussion `/mount_creature` et `/unmount_creature` (chaînes 0xd62c40 / 0xd62c50), envoyées en
+  TS_CS_CHAT_REQUEST de type 0 sans argument (§17).
 - 320 : si cavalier **et** créature existent → FUN_006ac060 (lien), et si `success` : les deux objets sont posés en
   `(x, y, z_terrain)` (FUN_00a69100, état 0x8c), animation vtbl+0x178, puis vtbl+0x284(msg) ; si l'un manque →
   FUN_006ab3f0(cavalier, créature, 1) (lien différé). Joueur local + success → message 0x168.
@@ -213,8 +213,8 @@ Traitements au chargement [O] :
 | 0x02d | f32 | target_fx_size | [O lecture FUN_0094e9d0, D sens] |
 | 0x031 | i32 | **walk_speed** (÷ 7) | [O] FUN_00963e10 ; 40 le plus souvent |
 | 0x035 | i32 | **run_speed** (÷ 7) | [O] FUN_00963e10 ; 80 le plus souvent |
-| 0x039 / 0x03d | i32 | vitesses de monture ? | [D] 50 / 120 le plus souvent |
-| 0x041 | i8 | is_riding_only ? | [O] fiche carte FUN_0075d920 n'affiche rien si < 0 ou == 1 ; 0:3507, 1:23, 2:13 |
+| 0x039 / 0x03d | i32 | riding_walk_speed / riding_run_speed | [O] valeurs : 50 / 100 le plus souvent, ordre variable selon les montures ; jamais lues par le client (§17) |
+| 0x041 | i8 | **is_riding_only** | [O] 0 : 3 507, 1 : 23, 2 : 13 ; monter exige ≥ 1 (FUN_006c6b20, §17) ; la fiche carte FUN_0075d920 n'affiche rien si < 0 ou == 1 |
 | 0x042 | i32 | riding_motion_type ? | [O] → vtbl+0x31c à l'ENTER ; 0..6 |
 | 0x046 | i32 | attack_range ? | [D] 20..2000 |
 | 0x04a | i32 | walk_type ? | [O lecture FUN_00954810] |
@@ -272,7 +272,8 @@ Autres tables mesurées (non analysées côté client) [O mesure] : db_creaturee
   joueur, `code` encodé, `name`) → STAT_INFO / HPMP pour summon_handle.
 - **Renvoyer** : C→S TS_CS_SKILL 4002, target = card_handle → S→C SKILL → **305** summon_handle → LEAVE (9).
   Le serveur peut prévenir par 306 (summon_handle, délai) avant un renvoi forcé.
-- **Monture** : `/mount_creature` → S→C **320** (cavalier, créature, x, y, success = 1) ; descente → **321**.
+- **Monture** : C→S TS_CS_CHAT_REQUEST `/mount_creature` → S→C **320** (cavalier, créature, x, y, success = 1) ;
+  `/unmount_creature` → **321** (§17).
 - **Montée de niveau** : EXP_UPDATE (1003) puis LEVEL_UPDATE (1002) avec summon_handle ; barre d'EXP recalculée
   depuis db_summonexp (§8). **Évolution** (dialogue d'éleveur, créature dans sa carte) : S→C **307**
   (card_handle, summon_handle, nouveau name/code), puis 301 avec le nouveau code et la carte (§16).
@@ -343,8 +344,8 @@ deux joueurs : 302 chez l'un, 301 chez l'autre, `character_pet.owner` modifié. 
 d'origine.**
 
 Restent à faire : combat et EXP des créatures, statistiques réelles (PV/PM provisoires tirés du niveau, pleins à
-chaque invocation), monture (320/321), équipement de créature, familiers
-(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. Le renommage (322/323) est fait : §15. L'évolution (307) est faite : §16. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
+chaque invocation), équipement de créature, familiers
+(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. Le renommage (322/323) est fait : §15. L'évolution (307) est faite : §16. La monture (320/321) est faite : §17. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
 `skill_protocol.md` §14.
 
 ## 13. Créature pilotée par le client — combat (2026-11-26)
@@ -540,3 +541,78 @@ Validation (MariaDB de test isolée, `rz-bot --talk --evolve` près d'Andariel) 
 |---|---|
 | `/run creature_evolution(%u)` : chaîne, xref et FUN_006de970 | `ev_c50217bed422e42245cdbb99f9d7255de3ffd70388d137ca31b7866ace87a4cd` / `ev_71007b32482a8530ec6ac6890288217490474018f7c48a2738dfa9813f017fdb` |
 | Commandes `/run` du client (dont `set_creature_value`, `ev_1_level`) | `ev_0389ed27f617f00ce4aded52770fdd47bbe9cbd2a01a9a8a28bc86f5a99cc163` |
+
+## 17. Monture sur créature (2026-12-07)
+
+### 17.1 Constats
+
+- **Demande** [O] : FUN_0096f6f0 et FUN_0096f9b0 sont les entrées 0x2ac et 0x2b8 de la vtable 0xd628d8, dont le
+  RTTI (0xe10520 → 0xeb2698) est `SGameLocalPlayer`. Après l'anti-répétition FUN_0096ff70 (sinon texte 0xdd),
+  elles appellent `vtbl+0x10c(0, nom, "/mount_creature")` (ou `"/unmount_creature"`). `vtbl+0x10c` (FUN_009f2e80)
+  remonte à l'objet parent (`+0x5c`, entrée 0x110). La signature est celle de l'envoi de chat FUN_006d77a0(type,
+  cible, texte) [D, chaîne non suivie jusqu'au bout]. Le serveur reçoit donc un TS_CS_CHAT_REQUEST de type 0 dont
+  le texte est `/mount_creature`, **sans handle de créature**.
+- **Contrôles du client avant de monter** [O] (FUN_006c6b20). Chacun a son texte :
+  - créature invoquée : 0x17a ;
+  - `is_riding_only` (rec+0x041) ≥ 1, sinon 0x177 « You may not ride that creature. » ;
+  - joueur immobile : 0x16d ;
+  - créature utilisable (octet +0x630) : 0x177 ;
+  - distance joueur ↔ créature ≤ 36 : 0x178 « not close enough » ;
+  - pas de monture en donjon : 0x1b4.
+- **Textes** [O] : 0x168 et 0x169 viennent du client (« You mount / dismount your #@creature_name@# ») ;
+  0x16a « fallen off your mount » ; 0x16f « Action impossible en chevauchant une monture ».
+- **`is_riding_only`** [O, valeurs ; D, sens] :
+
+  | Valeur | Nombre | Exemples |
+  |---|---|---|
+  | 0 | 3 507 | créatures ordinaires (Loup, Yéti…) |
+  | 1 | 23 | montures seules : Ornitho, Lydian, Tigre Blanc, Oryx Sacré |
+  | 2 | 13 | montures qui combattent aussi : dragons anciens, licornes, Lydian Roi et Empereur |
+
+- **Vitesses de monture** rec+0x039 / +0x03d [O, valeurs ; D, sens] :
+  - aucun des 66 lecteurs de la fiche (appelants de FUN_006acb90) ne les lit, donc la vitesse vient du serveur ;
+  - l'ordre des deux colonnes varie : Ornitho 80 / 200, Lydian 80 / 230, dragon 280 / 100, licorne 260 / 120 ;
+  - créatures ordinaires : 50 / 100.
+- Table des commandes du client vers 0xd31200 (`sit`, `stand`, `ride`, `leave`, `mount_creature`…) : aucune
+  référence directe ; non exploitée.
+
+### 17.2 Implémentation RappelzCore
+
+| Étape | Choix |
+|---|---|
+| Demande | `/mount_creature` et `/unmount_creature` sont interceptés dans le chat avant les autres commandes (`mount.rs`). Un argument éventuel est ignoré |
+| Monter | première créature invoquée vivante avec `is_riding_only` ≥ 1, sinon 0x177. Distance ≤ 36 + 24 de marge [D], sinon 0x178. Le joueur s'arrête ; la créature est posée sous lui et cesse de combattre |
+| Paquet | 320 (cavalier, créature, x, y, success 1) au cavalier et à ceux qui voient l'un des deux ; STAT_INFO avec la nouvelle vitesse |
+| Vitesse | la plus grande des deux colonnes, jamais sous la vitesse à pied, plafonnée à 255 (MOVE en u8) [D]. Ornitho : 200 |
+| Pendant la monte | la créature copie le mouvement du cavalier, sans MOVE à elle (le client les lie). Refusés au cavalier : son attaque et ses compétences sauf 4001 / 4002 (texte 0x16f, comme le client). Refusés à la créature : attaque et déplacement |
+| Nouvel observateur | après les ENTER des deux objets, 320 avec `success` 0 : le client lie sans reposer ni afficher 0x168 [O, FUN_006afa10] |
+| Descendre | `/unmount_creature` → 321 (flag 0) et vitesse rendue. Descente automatique : renvoi (321 avant 305), mort de la créature (321 + texte 0x16a), mort du joueur, déconnexion |
+| Non fait | pas de contrôle « donjon » (0x1b4, aucune marque de donjon côté serveur) ; la monte n'est pas enregistrée en base (on repart à pied) |
+
+Validation (MariaDB de test isolée, `rz-bot --summon --summon-code 1001 --mount`, carte de test passée en
+Ornitho 1001 puis remise en Yéti) :
+- montée : 320 `success` 1 chez Rcore et chez l'observateur Rtwo ;
+- vitesse : STAT_INFO à 200, MOVE du joueur à 200 ;
+- descente (`--late-cmd /unmount_creature`) : 321 et vitesse revenue à 120 ;
+- Rtwo connecté pendant la monte : ENTER puis 320 `success` 0 ;
+- Fenrir (2903, `is_riding_only` 0) : refus « Vous ne pouvez pas monter cette créature. » ;
+- monté puis 4002 : 321 puis 305 ;
+- déconnexion en étant monté : pas d'erreur serveur.
+
+Test unitaire `mount_links_rider_and_creature_until_dismount` : il couvre aussi la mort de la monture et le refus
+d'attaque de la créature.
+
+**Non vérifié** :
+- le client graphique d'origine (animation, liaison, vitesse affichée) ;
+- en réel, le refus d'attaque ou de compétence du cavalier (code seulement) ;
+- la vraie vitesse des montures officielles.
+
+| Contenu | Evidence ID |
+|---|---|
+| xrefs de `/mount_creature` / `/unmount_creature` | `ev_0a8c88727aa4ad3b7306c5b9f5a71eed272e56e4349701dc9f6ff64e1ad81977` / `ev_0a17440a4cc7aec4be3e42861c7ca188966fb177682007127a3eb781d2a7f45f` |
+| FUN_0096f6f0 / FUN_0096f9b0 (envoi des commandes) | `ev_6510448a36c4303d9febf77361ffa1ac7a188250200222123de074d1da8f10e0` |
+| Entrée de vtable 0xd62b84, vtable et RTTI `SGameLocalPlayer` | `ev_7362ef0575af2d88856677e8d2590af6e01ce44ece2cde610a3fbfdf698764a5` / `ev_a85b1f812f6e021ffadd071a2f60a68d919f9915eb7d547c51018a0c33f27464` / `ev_1b3b31313117ec31d12369fc2feab6a64e0f471062a4470c8d95bffdb4bb9c0f` / `ev_4e6578fd328fdd2dfb87b5c42e6ffaa4e75d4d5a9ecc7ad8f66f743f3c9b732b` |
+| FUN_009f2e80 (`vtbl+0x10c`), FUN_0096ff70 (anti-répétition) | `ev_dd7f80236a45196c2aa9fdf872243f967b5bfd0582224d3307cfba35d8b81fba` / `ev_7220e0100c976c73a45476c6144a4b7d496f5281db8fae9a45a96b09bf269574` |
+| Envoi de chat FUN_006d77a0 | `ev_946a3be421ff43c3227f5f021cba67d8e5338c8fb8c860d945683597954194dc` |
+| Chaînes « mount », table de commandes 0xd31200 | `ev_1f65fc47f579efb0b5a4b073554b14487931cf92c1def6617792f2232bb15709` / `ev_f4c449b3f4c588509e1e04b974a413d2e573e16b0011f871b0dc7ac75465065a` |
+| Lecteurs de la fiche (dont FUN_006c6b20, contrôles de montée) | `ev_54a38c2b80fd6dd8fc884b8c04be709dfe251c8fe9d0675d7bca35eeac1d892c` / `ev_3abf5d256ebfe6b315626337a198390b4f9d79992070f4b59f3afc6691e20987` |

@@ -18,6 +18,7 @@ mod loot;
 mod job_progression;
 mod party;
 mod quests;
+mod mount;
 mod rename;
 mod storage;
 mod spells;

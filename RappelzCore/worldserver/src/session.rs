@@ -593,7 +593,9 @@ impl Session {
         let now = world.now();
         world.cancel_restoration(g.handle);
         // Vitesse modifiée par les états ; `move_speed` garde la valeur de base (publish_stats).
-        let speed = world.stat(g.handle, rz_rappelz::states::Stat::MoveSpeed, i32::from(s.move_speed)).clamp(1, 255) as u8;
+        // À cheval, la base est la vitesse de la monture (mount.rs).
+        let base_speed = world.riding_speed(g.handle).unwrap_or(s.move_speed);
+        let speed = world.stat(g.handle, rz_rappelz::states::Stat::MoveSpeed, i32::from(base_speed)).clamp(1, 255) as u8;
         let Some(p) = world.players.get_mut(&g.handle) else { return };
         // Anti-téléportation : le départ annoncé doit être proche de la position serveur.
         let (sx, sy) = p.motion.position(now);
@@ -603,7 +605,7 @@ impl Session {
             (sx, sy)
         };
         p.motion = Motion { x, y, start_time: now, points: req.points.clone(), speed: f32::from(speed) * s.speed_scale };
-        p.move_speed=s.move_speed;
+        p.move_speed = base_speed;
         let layer = p.layer;
         let packet = msg::ScMove { start_time: now, handle: g.handle, tlayer: layer, speed, points: req.points }.to_packet();
         world.broadcast_around(g.handle, &packet, true);
@@ -615,6 +617,11 @@ impl Session {
         let name = g.character.name.clone();
         let guid = g.character.guid;
         let text = req.message.trim().to_string();
+        // Bouton de monture du client SFrame (/mount_creature, /unmount_creature).
+        if let Some(up) = crate::mount::command(&text) {
+            self.mount_command(up);
+            return Ok(());
+        }
         // Commandes de groupe du client SFrame (/pcreate, /pinvite, /pjoin…).
         if let Some(cmd) = rz_proto::party_text::Command::parse(&text) {
             return self.party(cmd.into()).await;
