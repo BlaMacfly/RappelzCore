@@ -11,6 +11,7 @@ pub mod groups;
 pub mod guilds;
 pub mod pets;
 pub mod quests;
+pub mod social;
 pub mod trade;
 pub mod srp6;
 

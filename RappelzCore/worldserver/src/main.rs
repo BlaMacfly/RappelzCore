@@ -9,6 +9,7 @@ mod soap;
 mod shutdown;
 mod data;
 mod gameplay;
+mod friend;
 mod guild;
 mod items;
 mod ground;
@@ -167,6 +168,9 @@ async fn main() -> Result<()> {
     let guilds = rz_database::guilds::load_all(&chars).await?;
     tracing::info!(">> guildes : {} (guild / guild_member / guild_rank)", guilds.len());
     world.guilds.load(guilds, rz_database::guilds::max_id(&chars).await?);
+    let socials = rz_database::social::load_all(&chars).await?;
+    tracing::info!(">> amis et liste noire : {} relations (character_social)", socials.len());
+    world.socials.load(socials);
     world.loot = loot::LootStore::load(&world_db).await?;
     tracing::info!(
         ">> butin : {} monstres (creature_loot_template), {} groupes (reference_loot_template)",

@@ -36,6 +36,9 @@ struct Cli {
     /// Commandes de chat envoyées après l'entrée en jeu (ex. « .additem 244201 »).
     #[arg(long = "cmd")]
     cmds: Vec<String>,
+    /// Chuchotements « Nom:texte » envoyés après les commandes (chat de type 3).
+    #[arg(long = "whisper")]
+    whispers: Vec<String>,
     /// Attaque le premier monstre visible.
     #[arg(long)]
     attack: bool,
@@ -270,6 +273,11 @@ async fn main() -> Result<()> {
             message: c.clone(),
         })
         .await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for wh in &cli.whispers {
+        let (target, text) = wh.split_once(':').context("--whisper attend Nom:texte")?;
+        w.send(&msg::CsChatRequest { target: target.into(), request_id: 0, chat_type: 3, message: text.into() }).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     if let Some(say) = &cli.say {
@@ -580,6 +588,9 @@ async fn main() -> Result<()> {
                         tracing::info!("[guilde] réponse : {reply}");
                         w.send(&msg::CsChatRequest { target: String::new(), request_id: 0, chat_type: 0, message: reply }).await?;
                     }
+                } else if c.sender == "@FRIEND" && c.chat_type == 140 {
+                    // Amis et liste noire du client SFrame : FLIST, FSTATUS, DLIST.
+                    tracing::info!("[amis] {}", c.message);
                 } else {
                     chats.push(format!("{} : {}", c.sender, c.message));
                 }

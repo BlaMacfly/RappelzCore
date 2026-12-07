@@ -316,12 +316,13 @@ impl Session {
         };
         characters::soft_delete(&ctx.chars, c.guid, self.account_id()).await?;
         // Comme AzerothCore : le personnage supprimé quitte son groupe.
-        let (stores, guild_stores) = {
+        let (stores, guild_stores, friend_stores) = {
             let mut world = ctx.world.lock().unwrap();
-            (world.party_forget(c.guid), world.guild_forget(c.guid))
+            (world.party_forget(c.guid), world.guild_forget(c.guid), world.friend_forget(c.guid))
         };
         crate::party::store(&ctx.chars, &stores).await;
         crate::guild::store(&ctx.chars, &guild_stores).await;
+        crate::friend::store(&ctx.chars, &friend_stores).await;
         let left = characters::list_for_account(&ctx.chars, self.account_id()).await?.len();
         auth::update_realm_character_count(&ctx.login, ctx.settings.realm_id, self.account_id(), left as u8).await?;
         tracing::info!("{} : personnage {} supprimé", self.addr, c.name);
@@ -610,6 +611,7 @@ impl Session {
         let Some(g) = &self.in_game else { return Ok(()) };
         let handle = g.handle;
         let name = g.character.name.clone();
+        let guid = g.character.guid;
         let text = req.message.trim().to_string();
         // Commandes de groupe du client SFrame (/pcreate, /pinvite, /pjoin…).
         if let Some(cmd) = rz_proto::party_text::Command::parse(&text) {
@@ -618,6 +620,10 @@ impl Session {
         // Commandes de guilde du client SFrame (/gcreate, /ginvite, /gjoin…).
         if let Some(cmd) = rz_proto::guild_text::Command::parse(&text) {
             return self.guild(cmd.into()).await;
+        }
+        // Amis et liste noire du client SFrame (/add_friend, /del_friend, /add_denial…).
+        if let Some(cmd) = rz_proto::friend_text::Command::parse(&text) {
+            return self.friend(cmd.into()).await;
         }
         if text.starts_with('.') || (text.starts_with('/') && self.gm_level > 0) {
             commands::handle(self, &text[1..]).await?;
@@ -629,6 +635,10 @@ impl Session {
             chat_type::PARTY => world.party_chat(handle,&text),
             chat_type::GUILD => world.guild_chat(handle, &text),
             chat_type::WHISPER => match world.find_by_name(&req.target) {
+                // Comme AzerothCore : un joueur ignoré ne peut pas chuchoter.
+                Some(target) if world.friend_ignores(target.guid, guid) => {
+                    world.notify(handle, &format!("{} ne souhaite pas recevoir vos messages.", target.name));
+                }
                 Some(target) => {
                     let packet = msg::ScChat { sender: name, chat_type: chat_type::WHISPER, message: text }.to_packet();
                     let _ = target.tx.send(packet);

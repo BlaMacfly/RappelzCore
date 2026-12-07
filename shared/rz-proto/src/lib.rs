@@ -4,6 +4,7 @@
 pub mod cipher;
 pub mod conn;
 pub mod entity_id;
+pub mod friend_text;
 pub mod guild_text;
 pub mod msg;
 pub mod msg_game;

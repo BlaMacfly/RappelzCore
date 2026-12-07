@@ -192,6 +192,7 @@ pub struct World {
     pub(crate) item_cooldowns:HashMap<(u32,u32),u64>,
     pub(crate) parties: crate::party::Parties,
     pub(crate) guilds: crate::guild::Guilds,
+    pub(crate) socials: crate::friend::Socials,
     pub(crate) party_clients: HashSet<u32>,
     pub(crate) party_sent: HashMap<u32,rz_proto::party::ScPartyState>,
     started: Instant,
@@ -247,7 +248,7 @@ impl World {
             })
             .collect();
         let mut world = Self {
-            parties:Default::default(),guilds:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),socials:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(),
             players: HashMap::new(),
             npcs,
@@ -312,6 +313,7 @@ impl World {
         self.max_online = self.max_online.max(self.players.len());
         self.party_login(handle);
         self.guild_login(handle);
+        self.friend_login(handle);
     }
 
     /// Retire un joueur et prévient ceux qui le voyaient.
@@ -325,6 +327,7 @@ impl World {
         let p = self.players.remove(&handle)?;
         self.party_logout(p.guid, &p.name);
         self.guild_logout(p.guid, &p.name);
+        self.friend_logout(p.guid, &p.name);
         self.party_clients.remove(&handle);self.party_sent.remove(&handle);
         self.publish_parties();
         let leave = msg::ScLeave { handle }.to_packet();
@@ -939,7 +942,7 @@ mod tests {
 
     fn test_world() -> (World, Vec<tokio::sync::mpsc::UnboundedReceiver<RawPacket>>) {
         let mut world = World {
-            parties:Default::default(),guilds:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),socials:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(), players: HashMap::new(), npcs: HashMap::new(), monsters: HashMap::new(),
             next_handle: 3, next_monster_handle: MONSTER_HANDLE_BASE, visibility_distance: 540.0,
             max_online: 0, last_regen: 0, trades: Default::default(), states: Default::default(), spells: Default::default(), summons: Default::default(), ground: Default::default(), loot: Default::default(), casts:HashMap::new(),cast_cooldowns:HashMap::new(),item_cooldowns:HashMap::new(),
@@ -1203,6 +1206,36 @@ mod tests {
         world.guild_action(2,Action::Disband);
         assert_eq!(guild_texts(&mut receivers[1]),["DESTROY|Fiers"]);
         assert!(world.guilds.by_id(1).is_none()&&world.players[&2].enter.guild_id==0);
+    }
+
+    #[test]
+    fn sframe_friend_texts_follow_the_client_protocol() {
+        use crate::friend::{Action,Kind};
+        let (mut world,mut receivers)=test_world();
+        fn friend_texts(rx:&mut tokio::sync::mpsc::UnboundedReceiver<RawPacket>)->Vec<String>{
+            std::iter::from_fn(||rx.try_recv().ok()).filter(|p|p.id==msg::id::TS_SC_CHAT).map(|p|msg::ScChat::from_packet(&p).unwrap())
+                .filter(|c|c.sender=="@FRIEND"&&c.chat_type==140).map(|c|c.message).collect()
+        }
+        let target=Some((2,"Player2".to_string()));
+        assert_eq!(world.friend_action(1,Action::Add(Kind::Friend,"player2".into()),target.clone()),
+            [crate::friend::Store::Add{owner:1,other:2,flag:1}]);
+        assert_eq!(friend_texts(&mut receivers[0]),["FLIST|Player2|1"]);
+        assert!(world.friend_action(1,Action::Add(Kind::Friend,"Player2".into()),target.clone()).is_empty());
+        assert!(world.friend_action(1,Action::Add(Kind::Friend,"Nobody".into()),None).is_empty());
+        world.friend_action(2,Action::Add(Kind::Ignored,"Player1".into()),Some((1,"Player1".to_string())));
+        assert_eq!(friend_texts(&mut receivers[1]),["DLIST|Player1"]);
+        assert!(world.friend_ignores(2,1)&&!world.friend_ignores(1,2));
+        // Déconnexion puis retour de Player2 : FSTATUS chez Player1, listes complètes chez Player2.
+        let p2=world.remove_player(2).unwrap();
+        assert_eq!(friend_texts(&mut receivers[0]),["FSTATUS|Player2|0"]);
+        world.add_player(p2);
+        assert_eq!(friend_texts(&mut receivers[0]),["FSTATUS|Player2|1"]);
+        assert_eq!(friend_texts(&mut receivers[1]),["FLIST","DLIST|Player1"]);
+        world.friend_action(1,Action::Remove(Kind::Friend,"PLAYER2".into()),None);
+        assert_eq!(friend_texts(&mut receivers[0]),["FLIST"]);
+        // Personnage supprimé : il quitte la liste noire de Player2.
+        assert_eq!(world.friend_forget(1),[crate::friend::Store::Forget{guid:1}]);
+        assert_eq!(friend_texts(&mut receivers[1]),["FLIST","DLIST"]);
     }
 
     fn isolated_session(skills:Option<rz_rappelz::skills::SkillBook>)->(crate::session::Session,tokio::sync::mpsc::UnboundedReceiver<RawPacket>) {
@@ -1982,7 +2015,8 @@ mod tests {
     #[test]
     fn job_level_publication_changes_no_vitals_and_rechecks_current_observer_visibility() {
         let (mut world,mut receivers)=test_world();world.players.get_mut(&1).unwrap().enter.creature.level=1;
-        let (mut extra,_)=test_world();let mut hidden=extra.players.remove(&1).unwrap();let (tx,mut hidden_rx)=tokio::sync::mpsc::unbounded_channel();hidden.handle=3;hidden.layer=1;hidden.tx=tx;world.add_player(hidden);
+        let (mut extra,_)=test_world();let mut hidden=extra.players.remove(&1).unwrap();let (tx,mut hidden_rx)=tokio::sync::mpsc::unbounded_channel();hidden.handle=3;hidden.guid=3;hidden.layer=1;hidden.tx=tx;world.add_player(hidden);
+        while hidden_rx.try_recv().is_ok() {} // FLIST / DLIST de l'entrée en jeu
         let p=&world.players[&1];let before=(p.hp,p.mp,p.max_hp,p.max_mp,p.attack,p.defence,p.enter.creature.level);
         world.publish_job_level(1,1,2);
         for rx in &mut receivers {let update=game::ScLevelUpdate::from_packet(&rx.try_recv().unwrap()).unwrap();assert_eq!((update.handle,update.level,update.job_level),(1,1,2));assert!(rx.try_recv().is_err());}
@@ -2008,6 +2042,7 @@ mod tests {
     async fn stale_queued_reward_cannot_overwrite_a_reauthenticated_character() {
         let (mut session,mut rx)=isolated_session(None);session.ctx.chars.close().await;
         {let mut w=session.ctx.world.lock().unwrap();let mut player=w.remove_player(1).unwrap();player.handle=3;w.add_player(player);}
+        while rx.try_recv().is_ok() {} // FLIST / DLIST de l'entrée en jeu
         let result=session.handle_world_event(WorldEvent::Reward{exp:5,jp:3,gold:10,monster:"Fixture".into(),monster_id:0,summon:None}).await;
         assert!(result.unwrap_err().to_string().contains("reward lost world ownership"));assert!(session.in_game.is_none());
         assert_eq!(session.ctx.world.lock().unwrap().players[&3].guid,1);assert!(rx.try_recv().is_err());session.leave_world().await.unwrap();
