@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 rz-common = { path = "../../../shared/rz-common" }
 rz-proto = { path = "../../../shared/rz-proto" }
+rz-rappelz = { path = "../../../shared/rz-rappelz" }
 anyhow.workspace = true
 tracing.workspace = true
 tokio.workspace = true

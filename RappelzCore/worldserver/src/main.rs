@@ -22,6 +22,7 @@ mod spells;
 mod states;
 mod stats;
 mod summons;
+mod taming;
 mod trade;
 mod session;
 mod skills;
@@ -60,6 +61,8 @@ pub struct Settings {
     pub move_speed: u8,
     /// Part de l'EXP d'un monstre gagnée par la créature invoquée du tueur [D].
     pub summon_exp_rate: f32,
+    /// Carte de créature neuve vierge (à apprivoiser), sinon remplie d'office par `Item.summon_id`.
+    pub blank_cards: bool,
     /// Résurrection d'office au point de retour, pour un client qui n'envoie pas 513 ; 0 = jamais.
     pub auto_resurrect: u32,
     pub speed_scale: f32,
@@ -154,6 +157,7 @@ async fn main() -> Result<()> {
         cell_size: conf.int("Rappelz.CellSize", 6i32),
         move_speed: conf.int("Rappelz.PlayerMoveSpeed", 120u8),
         summon_exp_rate: conf.float("Rappelz.SummonExpRate", 1.0f32).clamp(0.0, 100.0),
+        blank_cards: conf.int("Rappelz.BlankCreatureCards", 1u8) != 0,
         speed_scale: conf.float("Rappelz.MoveSpeedScale", 1.0),
         move_tolerance: conf.float("Rappelz.MoveTolerance", 60.0),
         auto_resurrect: conf.int("Rappelz.AutoResurrectSeconds", 60u32).min(86_400),

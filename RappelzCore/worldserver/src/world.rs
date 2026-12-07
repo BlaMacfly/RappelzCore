@@ -93,6 +93,8 @@ pub enum WorldEvent {
     /// Échange à l'issue SQL incertaine : quitter sans sauvegarder.
     TradeUncertain,
     TradeApplied { lost: Vec<(u32, u32)>, gained: Vec<rz_database::trade::Received>, gold_delta: i64 },
+    /// Apprivoisement réussi : la carte (guid d'objet) reçoit la créature.
+    Tamed { card: u32, creature: u32, name: String },
 }
 
 pub struct PlayerEntity {
@@ -193,6 +195,8 @@ pub struct World {
     pub(crate) parties: crate::party::Parties,
     pub(crate) guilds: crate::guild::Guilds,
     pub(crate) socials: crate::friend::Socials,
+    /// Charmes d'apprivoisement en cours, par monstre (`taming.rs`).
+    pub(crate) tamings: crate::taming::Tamings,
     pub(crate) party_clients: HashSet<u32>,
     pub(crate) party_sent: HashMap<u32,rz_proto::party::ScPartyState>,
     started: Instant,
@@ -248,7 +252,7 @@ impl World {
             })
             .collect();
         let mut world = Self {
-            parties:Default::default(),guilds:Default::default(),socials:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),socials:Default::default(),tamings:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(),
             players: HashMap::new(),
             npcs,
@@ -320,6 +324,7 @@ impl World {
     pub fn remove_player(&mut self, handle: u32) -> Option<PlayerEntity> {
         self.cancel_restoration(handle);
         self.cancel_trade(handle);
+        self.taming_logout(handle);
         for summon in self.summoned_by(handle) {
             self.unsummon(summon);
         }
@@ -665,6 +670,7 @@ impl World {
         self.tick_states(now);
         self.tick_player_attacks(now);
         self.tick_monsters(now);
+        self.tick_tamings(now);
         self.tick_ground(now);
         self.tick_summons(now);
         if now.saturating_sub(self.last_regen) >= REGEN_INTERVAL {
@@ -739,6 +745,7 @@ impl World {
     }
 
     pub(crate) fn kill_monster(&mut self, mh: u32, killer: u32, now: u32) {
+        self.resolve_taming(mh);
         self.clear_states(mh);
         let Some(m) = self.monsters.get_mut(&mh) else { return };
         m.dead_since = Some(now);
@@ -942,7 +949,7 @@ mod tests {
 
     fn test_world() -> (World, Vec<tokio::sync::mpsc::UnboundedReceiver<RawPacket>>) {
         let mut world = World {
-            parties:Default::default(),guilds:Default::default(),socials:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
+            parties:Default::default(),guilds:Default::default(),socials:Default::default(),tamings:Default::default(),party_clients:HashSet::new(),party_sent:HashMap::new(),
             started: Instant::now(), players: HashMap::new(), npcs: HashMap::new(), monsters: HashMap::new(),
             next_handle: 3, next_monster_handle: MONSTER_HANDLE_BASE, visibility_distance: 540.0,
             max_online: 0, last_regen: 0, trades: Default::default(), states: Default::default(), spells: Default::default(), summons: Default::default(), ground: Default::default(), loot: Default::default(), casts:HashMap::new(),cast_cooldowns:HashMap::new(),item_cooldowns:HashMap::new(),
@@ -1248,7 +1255,7 @@ mod tests {
         let data=GameData {progression:None,restoration:None,skills,jobs:HashMap::new(),npcs:vec![],teleports:vec![],strings:rz_rappelz::dbcstore::StringTable::empty(),
             monsters:HashMap::new(),items:HashMap::new(),vendors:RwLock::new(HashMap::new()),monster_spawns:vec![],quests:Default::default(),creatures:Default::default(),spells:Default::default(),states:Default::default(),passives:Default::default(),consumables:Default::default()};
         let settings=Settings {realm_id:1,network_key:vec![],characters_per_realm:1,start_level:1,start_money:0,start_positions:[(0.0,0.0);3],
-            region_size:180,cell_size:6,move_speed:120,summon_exp_rate:1.0,auto_resurrect:60,speed_scale:1.0,move_tolerance:60.0,save_interval:Duration::from_secs(60),player_limit:3,motd:String::new()};
+            region_size:180,cell_size:6,move_speed:120,summon_exp_rate:1.0,blank_cards:true,auto_resurrect:60,speed_scale:1.0,move_tolerance:60.0,save_interval:Duration::from_secs(60),player_limit:3,motd:String::new()};
         let ctx=Arc::new(Ctx {login:pool.clone(),chars:pool.clone(),world_db:pool,data,world:Mutex::new(world),settings,
             save_all:tokio::sync::broadcast::channel(4).0,shutdown:tokio::sync::watch::channel(false).0,
             character_guid:AtomicU32::new(1),item_guid:AtomicU32::new(99),creature_guid:AtomicU32::new(0)});
@@ -1333,6 +1340,94 @@ mod tests {
     fn spell_quote(kind: rz_rappelz::spells::SpellKind, cast: u32) -> rz_rappelz::spells::SpellQuote {
         rz_rappelz::spells::SpellQuote { id: 2001, level: 1, kind, mp: 5, cast, cooldown: 1000, group: 77,
             range: Some(192.0), ratio: 1.0, flat: 0.0, hp_ratio: 0.0, state: None, area: None, hits: 1, self_only: false, toggle: None, stage: 401 }
+    }
+
+    /// Paquets TAMING_INFO (mode, dompteur, cible) et textes @PARTY reçus.
+    fn taming_seen(rx: &mut tokio::sync::mpsc::UnboundedReceiver<RawPacket>) -> (Vec<(u8, u32, u32)>, Vec<String>) {
+        let (mut infos, mut texts) = (Vec::new(), Vec::new());
+        while let Ok(p) = rx.try_recv() {
+            if p.id == game::id::TS_SC_TAMING_INFO {
+                let t = game::ScTamingInfo::from_packet(&p).unwrap();
+                infos.push((t.mode, t.tamer, t.target));
+            } else if p.id == msg::id::TS_SC_CHAT {
+                let c = msg::ScChat::from_packet(&p).unwrap();
+                if c.sender == "@PARTY" && c.chat_type == 100 {
+                    texts.push(c.message);
+                }
+            }
+        }
+        (infos, texts)
+    }
+
+    #[test]
+    fn taming_charms_a_monster_and_resolves_on_its_death() {
+        use crate::taming::{refusal::*, Request};
+        use game::taming_mode;
+        use rz_rappelz::spells::SpellKind;
+        let (mut world, mut receivers) = test_world();
+        let plain = test_monster(&mut world);
+        let [wolf, wolf2, wolf3, hurt] = [(); 4].map(|_| {
+            let m = test_monster(&mut world);
+            world.monsters.get_mut(&m).unwrap().info.taming_id = 2901;
+            m
+        });
+        world.monsters.get_mut(&hurt).unwrap().hp -= 1;
+        world.update_visibility();
+        let (events, mut rewards) = tokio::sync::mpsc::unbounded_channel();
+        world.players.get_mut(&1).unwrap().events = events;
+        let card_of = |id: u32| (id == 2901).then_some(540_053);
+        let blank = [(40, 540_001), (41, 540_053)];
+        assert_eq!(world.taming_check(1, plain, &blank, card_of), Err(NOT_TAMABLE));
+        assert_eq!(world.taming_check(1, wolf, &blank[..1], card_of), Err(NO_CARD));
+        assert_eq!(world.taming_check(1, wolf, &blank, |_| Some(540_203)), Err(NO_CARD), "carte d'âme");
+        assert_eq!(world.taming_check(1, hurt, &blank, card_of), Err(IN_COMBAT));
+        assert_eq!(world.taming_check(1, wolf, &blank, card_of), Ok((41, 2901)));
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+
+        // FIRE : charme, annonce, le monstre se retourne contre le dompteur.
+        let tame = |bonus: f32| crate::spells::Action::Taming(Request { card: 41, creature: 2901, creature_name: "Loup Bleu".into(), bonus });
+        world.begin_spell(1, 1, wolf, spell_quote(SpellKind::Taming, 0), tame(1.0), vec![]).unwrap();
+        assert_eq!(taming_seen(&mut receivers[0]), (vec![(taming_mode::START, 1, wolf)], vec!["TAMING_START|Fixture".to_string()]));
+        assert_eq!(taming_seen(&mut receivers[1]).0, vec![(taming_mode::START, 1, wolf)], "les témoins voient l'effet");
+        assert_eq!(world.monsters[&wolf].target, Some(1));
+        assert_eq!(world.taming_check(1, wolf, &blank, card_of), Err(SAME_TARGET));
+        assert_eq!(world.taming_check(1, wolf2, &blank, card_of), Err(ALREADY_TAMING));
+        assert_eq!(world.taming_check(2, wolf, &blank, card_of), Err(ALREADY_TAMING));
+
+        // Mort du monstre, chance 1 : la carte 41 reçoit la créature.
+        let now = world.now();
+        world.kill_monster(wolf, 2, now);
+        assert_eq!(taming_seen(&mut receivers[0]), (vec![(taming_mode::SUCCESS, 1, wolf)], vec!["TAMING_SUCCESS|Loup Bleu".to_string()]));
+        let tamed: Vec<_> = std::iter::from_fn(|| rewards.try_recv().ok()).filter_map(|e| match e {
+            WorldEvent::Tamed { card, creature, name } => Some((card, creature, name)),
+            _ => None,
+        }).collect();
+        assert_eq!(tamed, vec![(41, 2901, "Loup Bleu".to_string())]);
+        assert!(world.tamings.is_empty());
+
+        // Chance nulle : échec, rien n'est donné.
+        world.cast_cooldowns.clear();
+        world.begin_spell(1, 1, wolf2, spell_quote(SpellKind::Taming, 0), tame(-1.0), vec![]).unwrap();
+        let now = world.now();
+        world.kill_monster(wolf2, 1, now);
+        let (infos, texts) = taming_seen(&mut receivers[0]);
+        assert_eq!((infos.last(), texts.last().map(String::as_str)), (Some(&(taming_mode::FAILED, 1, wolf2)), Some("TAMING_FAILED|Loup Bleu")));
+        assert!(!std::iter::from_fn(|| rewards.try_recv().ok()).any(|e| matches!(e, WorldEvent::Tamed { .. })));
+
+        // Le monstre abandonne (ou le dompteur part) : charme levé, mode 1.
+        world.cast_cooldowns.clear();
+        world.begin_spell(1, 1, wolf3, spell_quote(SpellKind::Taming, 0), tame(1.0), vec![]).unwrap();
+        world.monsters.get_mut(&wolf3).unwrap().target = None;
+        let now = world.now();
+        world.tick_tamings(now);
+        assert_eq!(taming_seen(&mut receivers[0]).0.last(), Some(&(taming_mode::CANCEL, 1, wolf3)));
+        world.monsters.get_mut(&wolf3).unwrap().target = None;
+        world.cast_cooldowns.clear();
+        world.begin_spell(1, 1, wolf3, spell_quote(SpellKind::Taming, 0), tame(1.0), vec![]).unwrap();
+        world.taming_card_gone(41);
+        assert_eq!(taming_seen(&mut receivers[1]).0.last(), Some(&(taming_mode::CANCEL, 1, wolf3)));
+        assert!(world.tamings.is_empty());
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
     }
 
     #[test]
@@ -2136,7 +2231,7 @@ mod tests {
         world.spawn_monster(MonsterInfo {
             id: 711, name: "Fixture".into(), level: 1, hp: 10, mp: 5,
             attack: 20, defence: 6, magic_defence: 4, exp: 5, jp: 3, gold_min: 0, gold_max: 0,
-            run_speed: 100.0, attack_range: 20.0, race: 0,
+            run_speed: 100.0, attack_range: 20.0, race: 0, taming_id: 0, taming_chance: 0.0,
         }, 10.0, 0.0, 0.0, 15)
     }
 

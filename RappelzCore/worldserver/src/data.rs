@@ -95,6 +95,10 @@ pub struct MonsterInfo {
     pub run_speed: f32,
     pub attack_range: f32,
     pub race: u8,
+    /// Créature obtenue en l'apprivoisant (`taming_id`) ; 0 = impossible.
+    pub taming_id: u32,
+    /// Chance de base de l'apprivoisement (`taming_percentage`, 0..1).
+    pub taming_chance: f32,
 }
 
 /// Objet (Item.dbc + prix de item_template).
@@ -210,6 +214,8 @@ impl GameData {
                             run_speed: (r.int("run_speed").max(1) as f32).min(250.0),
                             attack_range: (r.float("attack_range") * 12.0).clamp(20.0, 80.0),
                             race: r.int("race").clamp(0, 255) as u8,
+                            taming_id: r.int("taming_id").max(0) as u32,
+                            taming_chance: r.float("taming_percentage").clamp(0.0, 1.0),
                         },
                     );
                 }

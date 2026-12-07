@@ -138,6 +138,27 @@ pub fn mode(share: u8) -> String {
     format!("MODE|{share}")
 }
 
+/// Issue d'un apprivoisement, annoncée par le même canal (FUN_008d13a0, textes 327 à 329).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taming {
+    /// « La créature X est sous le charme. »
+    Start,
+    /// « Vous avez apprivoisé : X ! »
+    Success,
+    /// « Vous n'êtes pas parvenu à apprivoiser : X... »
+    Failed,
+}
+
+/// `TAMING_START|créature`, `TAMING_SUCCESS|créature` ou `TAMING_FAILED|créature`.
+pub fn taming(event: Taming, creature: &str) -> String {
+    let command = match event {
+        Taming::Start => "TAMING_START",
+        Taming::Success => "TAMING_SUCCESS",
+        Taming::Failed => "TAMING_FAILED",
+    };
+    format!("{command}|{}", field(creature))
+}
+
 /// `PPOS|handle|x|y|…` : positions des membres en ligne.
 pub fn ppos(points: &[(u32, i32, i32)]) -> String {
     let mut out = String::from("PPOS");
@@ -216,6 +237,13 @@ mod tests {
         let chat = system(destroy("Fiers"));
         let back = ScChat::from_packet(&chat.to_packet()).unwrap();
         assert_eq!((back.sender.as_str(), back.chat_type, back.message.as_str()), ("@PARTY", 100, "DESTROY|Fiers|0"));
+    }
+
+    #[test]
+    fn taming_texts_carry_the_creature_name() {
+        assert_eq!(taming(Taming::Start, "Loup|Bleu"), "TAMING_START|LoupBleu");
+        assert_eq!(taming(Taming::Success, "Loup Bleu"), "TAMING_SUCCESS|Loup Bleu");
+        assert_eq!(taming(Taming::Failed, "Loup Bleu"), "TAMING_FAILED|Loup Bleu");
     }
 
     #[test]

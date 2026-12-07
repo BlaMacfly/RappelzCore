@@ -56,6 +56,7 @@ pub mod id {
     pub const TS_SC_REMOVE_SUMMON_INFO: u16 = 302;
     pub const TS_EQUIP_SUMMON: u16 = 303;
     pub const TS_SC_UNSUMMON: u16 = 305;
+    pub const TS_SC_TAMING_INFO: u16 = 310;
     pub const TS_CS_CHANGE_SUMMON_NAME: u16 = 323;
     pub const TS_CS_GET_SUMMON_SETUP_INFO: u16 = 324;
     pub const TS_SC_OPEN_STORAGE: u16 = 211;
@@ -1145,6 +1146,35 @@ impl Message for ScAura {
     }
 }
 
+/// Modes de TS_SC_TAMING_INFO (docs/re/taming_protocol.md §2).
+pub mod taming_mode {
+    /// Effet d'apprivoisement posé sur la cible [O].
+    pub const START: u8 = 0;
+    /// Effet retiré, sans message [O] ; abandon [D].
+    pub const CANCEL: u8 = 1;
+    /// Effet retiré et fenêtre de résultat : réussite, échec [O branches, D sens].
+    pub const SUCCESS: u8 = 2;
+    pub const FAILED: u8 = 3;
+}
+
+/// TS_SC_TAMING_INFO (310), 16 octets [O] : effet d'apprivoisement sur la cible.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScTamingInfo {
+    pub mode: u8,
+    pub tamer: u32,
+    pub target: u32,
+}
+
+impl Message for ScTamingInfo {
+    const ID: u16 = id::TS_SC_TAMING_INFO;
+    fn write(&self, w: &mut Writer) {
+        w.u8(self.mode).u32(self.tamer).u32(self.target);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self { mode: r.u8()?, tamer: r.u32()?, target: r.u32()? })
+    }
+}
+
 /// Paquet 408 (C→S), 15 octets [O] : double-clic sur l'icône d'un état.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CsRemoveState {
@@ -1871,6 +1901,11 @@ mod tests {
         assert_eq!(size_of(&CsGetSummonSetupInfo(1)), 8);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_REMOVE_SUMMON_INFO }>(1)), 11);
         assert_eq!(size_of(&Handle::<{ id::TS_SC_UNSUMMON }>(1)), 11);
+        let t = ScTamingInfo { mode: taming_mode::SUCCESS, tamer: 7, target: 0x2000_0001 };
+        assert_eq!(size_of(&t), 16);
+        roundtrip(&t);
+        let bytes = t.to_packet().to_bytes();
+        assert_eq!((bytes[7], &bytes[8..12], &bytes[12..16]), (2, &7u32.to_le_bytes()[..], &0x2000_0001u32.to_le_bytes()[..]));
     }
 
     #[test]

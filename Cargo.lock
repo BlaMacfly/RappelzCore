@@ -1510,6 +1510,7 @@ dependencies = [
  "clap",
  "rz-common",
  "rz-proto",
+ "rz-rappelz",
  "tokio",
  "tracing",
 ]

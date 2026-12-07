@@ -90,6 +90,9 @@ pub enum SpellKind {
     /// 4001 / 4002 : la cible est une carte (docs/re/summon_protocol.md).
     Summon,
     Unsummon,
+    /// 603 (4003 / 4004) : apprivoisement d'un monstre (docs/re/taming_protocol.md). Bonus de
+    /// chance v1+L·v2 [D].
+    Taming,
 }
 
 /// État posé, évalué pour un niveau de compétence (§7).
@@ -119,7 +122,7 @@ fn stage_plays(kind: SpellKind, stage: u16) -> bool {
         SpellKind::Curse | SpellKind::Bless => matches!(stage, 401 | 501),
         SpellKind::Heal => stage == 401,
         // L'impact RESULT d'une bascule est purement visuel ; FIRE suffit à libérer le client.
-        SpellKind::Toggle | SpellKind::Summon | SpellKind::Unsummon => true,
+        SpellKind::Toggle | SpellKind::Summon | SpellKind::Unsummon | SpellKind::Taming => true,
     }
 }
 
@@ -293,6 +296,7 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         }
         (SUMMON, 601) => SpellKind::Summon,
         (UNSUMMON, 602) => SpellKind::Unsummon,
+        (_, 603) => SpellKind::Taming,
         (_, effect) => {
             let kind;
             (kind, area, hits) = shape(effect, &vars)?;
@@ -387,6 +391,7 @@ impl SpellBook {
             SpellKind::Physical => (v[0] + l * v[1], v[2] + l * v[3], 0.0),
             SpellKind::Magical => (v[0] + l * v[1], v[3] + l * v[4], 0.0),
             SpellKind::Heal => (v[0] + l * v[1], v[2] + l * v[3], v[4] + l * v[5]),
+            SpellKind::Taming => (v[0] + l * v[1], 0.0, 0.0),
             _ => (0.0, 0.0, 0.0),
         };
         let state = match d.state {
@@ -487,5 +492,10 @@ mod tests {
         assert_eq!(book.quote(SUMMON, 11).unwrap().cast, 0);
         assert_eq!(book.quote(UNSUMMON, 1).map(|q| (q.cast, q.mp)), Some((50, 5)));
         assert!(book.quote(2001, 0).is_none() && book.quote(2001, 51).is_none());
+        // Apprivoisement 4003 : 5 s, 80 + 20 PM par niveau, portée 20 × 12, bonus 0,06 + 0,03·L.
+        let q = book.quote(4003, 2).unwrap();
+        assert_eq!((q.kind, q.cast, q.mp, q.cooldown, q.range, q.self_only), (SpellKind::Taming, 500, 120, 100, Some(240.0), false));
+        assert!((q.ratio - 0.12).abs() < 1e-6);
+        assert_eq!(book.quote(4004, 1).map(|q| (q.kind, q.cast, q.mp)), Some((SpellKind::Taming, 150, 0)));
     }
 }

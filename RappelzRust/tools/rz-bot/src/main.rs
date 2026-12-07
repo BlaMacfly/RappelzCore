@@ -63,6 +63,12 @@ struct Cli {
     /// Avec --cast : vise son propre personnage (bonus, soins).
     #[arg(long)]
     cast_self: bool,
+    /// Avec --cast : ne vise que les monstres de cet id (Monster.dbc).
+    #[arg(long)]
+    cast_on: Option<u32>,
+    /// Avec --cast : après le FIRE (apprivoisement), attaque la cible jusqu'à sa mort.
+    #[arg(long)]
+    then_attack: bool,
     /// Mort : envoie TS_CS_RESURRECTION de ce type (0 point de retour, 2 objet) 6 s après.
     #[arg(long)]
     resurrect: Option<u8>,
@@ -90,6 +96,9 @@ struct Cli {
     /// Invoque la créature de la première carte reçue (TS_CS_SKILL 4001, formation place 1).
     #[arg(long)]
     summon: bool,
+    /// Avec --summon : invoque la carte portant cette créature plutôt que la première.
+    #[arg(long)]
+    summon_code: Option<i32>,
     /// Renvoie la créature dès qu'elle apparaît (TS_CS_SKILL 4002).
     #[arg(long)]
     unsummon: bool,
@@ -309,6 +318,7 @@ async fn main() -> Result<()> {
     let mut used = false;
     // Invocations : handle de créature → handle de carte.
     let mut card_of = std::collections::HashMap::<u32, u32>::new();
+    let mut summoning = false;
     let skill = |skill_id: u16, caster: u32, target: u32| game::CsSkill { skill_id, caster, target, x: 0.0, y: 0.0, z: 0.0, layer: 0, skill_level: 1 };
     // Échange : partenaire, verrous et confirmations vus.
     let (mut trade_partner, mut requested) = (None::<u32>, false);
@@ -370,9 +380,10 @@ async fn main() -> Result<()> {
             } {
                 (_, EnterKind::Npc { .. }) => npcs += 1,
                 (h, EnterKind::Monster { monster_id, creature, .. }) => {
-                    tracing::info!("[monde] monstre visible (id brut {monster_id}, {} PV)", creature.hp);
+                    let id = rz_rappelz::rdb::monster_id_decode(monster_id);
+                    tracing::info!("[monde] monstre {h} visible (id {id}, {} PV)", creature.hp);
                     first_monster.get_or_insert(h);
-                    if let (Some(id), None) = (cli.cast, cast_target) {
+                    if let (Some(id), None, true) = (cli.cast, cast_target, cli.cast_on.is_none_or(|on| on == id)) {
                         cast_target = Some(h);
                         w.send(&skill(id, lr.handle, h)).await?;
                     }
@@ -407,7 +418,12 @@ async fn main() -> Result<()> {
                 let a = game::ScAddSummonInfo::from_packet(&p)?;
                 tracing::info!("[invocation] fiche : carte {} → créature {} « {} » niveau {}", a.card_handle, a.code, a.name, a.level);
                 card_of.insert(a.summon_handle, a.card_handle);
-                if cli.summon && card_of.len() == 1 {
+                let wanted = match cli.summon_code {
+                    Some(code) => code == a.code && !summoning,
+                    None => card_of.len() == 1,
+                };
+                if cli.summon && wanted {
+                    summoning = true;
                     let mut cards = [0; game::FORMATION_SLOTS];
                     cards[0] = a.card_handle;
                     w.send(&game::EquipSummon { open_dialog: 0, cards }).await?;
@@ -423,7 +439,9 @@ async fn main() -> Result<()> {
                 let int = |o: usize| s.payload.get(o..o + 4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
                 // Impact : PV finaux en +5, montant en +9 (soin) ou +0xa (dégâts).
                 let hit = s.payload.get(9).copied();
+                let error = s.payload.get(4..6).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
                 match (phase, hit) {
+                    ("CASTING", _) if error != 0 => tracing::info!("[compétence] {} CASTING refusé : erreur {error}", s.skill_id),
                     ("CASTING", _) => tracing::info!("[compétence] {} CASTING {} cs", s.skill_id, int(0)),
                     ("FIRE", Some(game::skill_hit::RESULT)) => tracing::info!("[compétence] {} FIRE état posé : {}, PM {}", s.skill_id, s.payload.get(14) == Some(&1), s.caster_mp),
                     ("FIRE", Some(20)) => tracing::info!("[compétence] {} FIRE soin {} (PV {}), PM {}", s.skill_id, int(18), int(14), s.caster_mp),
@@ -441,6 +459,10 @@ async fn main() -> Result<()> {
                 if cli.interrupt && phase == "CASTING" {
                     w.send(&msg::CsMoveRequest { handle: lr.handle, x: lr.x, y: lr.y, cur_time: 0, speed_sync: false, points: vec![MovePoint { x: lr.x + 5.0, y: lr.y }] }).await?;
                 }
+                if let (true, Some(target), "FIRE", true) = (cli.then_attack, cast_target, phase, s.caster == lr.handle) {
+                    tracing::info!("[combat] attaque de {target} après la compétence");
+                    w.send(&game::CsAttackRequest { handle: lr.handle, target_handle: target }).await?;
+                }
                 if let (Some(id), Some(target), "FIRE", Some(secs)) = (cli.cast, cast_target, phase, again) {
                     again = None;
                     tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -452,6 +474,10 @@ async fn main() -> Result<()> {
                         w.send(&skill(id, lr.handle, target)).await?;
                     }
                 }
+            }
+            gid::TS_SC_TAMING_INFO => {
+                let t = game::ScTamingInfo::from_packet(&p)?;
+                tracing::info!("[apprivoisement] mode {} : dompteur {}, cible {}", t.mode, t.tamer, t.target);
             }
             gid::TS_SC_STATE => {
                 let s = game::ScState::from_packet(&p)?;
@@ -571,7 +597,7 @@ async fn main() -> Result<()> {
             id::TS_SC_CHAT => {
                 let c = msg::ScChat::from_packet(&p)?;
                 if c.sender == "@PARTY" && c.chat_type == 100 {
-                    // Groupe du client SFrame : texte `COMMANDE|champ|…`.
+                    // Groupe du client SFrame : texte `COMMANDE|champ|…` (et annonces TAMING_…).
                     tracing::info!("[groupe] {}", c.message);
                     let f: Vec<&str> = c.message.split('|').collect();
                     if cli.party_accept && f.len() >= 5 && f[0] == "INVITE" {
@@ -599,11 +625,12 @@ async fn main() -> Result<()> {
             gid::TS_SC_INVENTORY => {
                 for it in game::ScInventory::from_packet(&p)?.items {
                     tracing::info!(
-                        "[inventaire] objet {} (code {}, ×{}, position {})",
+                        "[inventaire] objet {} (code {}, ×{}, position {}, créature {})",
                         it.handle,
                         it.code,
                         it.count,
-                        it.wear_position
+                        it.wear_position,
+                        it.summon_code
                     );
                     if it.wear_position == game::WEAR_NONE {
                         bag.push(it.handle);

@@ -133,11 +133,12 @@ impl Session {
             uid: it.guid as i64,
             count: it.count as i64,
             endurance,
-            // Carte : créature enregistrée, sinon créature par défaut de l'objet.
+            // Carte : créature enregistrée ; sinon vierge (0), ou créature par défaut de l'objet si
+            // les cartes neuves sont remplies d'office.
             summon_code: self
                 .pet_of(it.handle())
                 .map(|p| p.entry)
-                .or_else(|| self.ctx.data.items.get(&it.entry).map(|i| i.card_creature))
+                .or_else(|| (!self.ctx.settings.blank_cards).then(|| self.ctx.data.items.get(&it.entry).map(|i| i.card_creature)).flatten())
                 .unwrap_or(0),
             level: 1,
             wear_position: if it.worn() {
@@ -581,6 +582,7 @@ impl Session {
                 ctx.world.lock().unwrap().notify(handle, "Vous êtes mort.");
             }
             WorldEvent::AutoResurrect => self.resurrect(0).await?,
+            WorldEvent::Tamed { card, creature, name } => self.tame_card(card, creature, name).await?,
         }
         self.send_skill_catalog();
         Ok(())

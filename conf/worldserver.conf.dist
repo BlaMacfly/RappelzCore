@@ -80,6 +80,10 @@ Rappelz.StartPosition.Asura = "8330 7167"
 #    Rappelz.SummonExpRate
 #        Description: Part de l'EXP d'un monstre gagnée en plus par la créature invoquée du tueur
 #                     (1.0 = autant que le joueur). Le client ne donne pas la règle d'origine.
+#    Rappelz.BlankCreatureCards
+#        Description: 1 = une carte de créature neuve est vierge : on la remplit en apprivoisant le
+#                     monstre correspondant (compétence 4003). 0 = elle reçoit d'office la créature
+#                     de `Item.summon_id` au niveau 1. Les cartes déjà remplies ne changent pas.
 #    Rappelz.MoveTolerance
 #        Description: Écart maximal toléré entre la position annoncée par le client et celle
 #                     calculée par le serveur (anti-téléportation).
@@ -91,6 +95,7 @@ Rappelz.PlayerMoveSpeed = 120
 Rappelz.MoveSpeedScale = 1.0
 Rappelz.MoveTolerance = 60
 Rappelz.SummonExpRate = 1.0
+Rappelz.BlankCreatureCards = 1
 Rappelz.AutoResurrectSeconds = 60
 
 ###################################################################################################

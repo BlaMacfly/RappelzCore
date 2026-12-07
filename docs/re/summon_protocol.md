@@ -289,7 +289,7 @@ Autres tables mesurées (non analysées côté client) [O mesure] : db_creaturee
 - Paquet 311 (hors table TM_) : seule l'écriture `[DAT_00ed0998]+0x11f4` est observée.
 - ENTER +0x5f (octet du ctor SGameCreature) et `db_creature` +0x0c, +0x18, +0x1c, +0x392..+0x3a2 : sens inconnu.
 - db_summonexp colonnes +0x08 / +0x10 : jamais lues par le client.
-- TS_SC_TAMING_INFO : correspondance des modes 1/2/3 avec TAMING_START/SUCCESS/FAILED non établie.
+- TS_SC_TAMING_INFO : modes 0 à 3 décrits dans `taming_protocol.md` §2 ; sens des modes 2 et 3 déduit.
 - Tailles S→C = étendue lue par le parseur ; un serveur officiel peut envoyer des octets supplémentaires ignorés.
 - Pets (350–354, ENTER obj_type 7 de 95 o.) : seulement effleurés (FUN_006aab90 lit master +0x40, code +0x44,
   name +0x4c, sans l'octet +0x5f).
@@ -342,8 +342,8 @@ deux joueurs : 302 chez l'un, 301 chez l'autre, `character_pet.owner` modifié. 
 d'origine.**
 
 Restent à faire : combat et EXP des créatures, statistiques réelles (PV/PM provisoires tirés du niveau, pleins à
-chaque invocation), évolution (307), renommage (322/323), monture (320/321), équipement de créature, apprivoisement
-(310), familiers (350–354), double invocation. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
+chaque invocation), évolution (307), renommage (322/323), monture (320/321), équipement de créature, familiers
+(350–354), double invocation. L'apprivoisement (310) est fait : `taming_protocol.md`. L'incantation et TS_SC_SKILL de 4001/4002 sont faits :
 `skill_protocol.md` §14.
 
 ## 13. Créature pilotée par le client — combat (2026-11-26)

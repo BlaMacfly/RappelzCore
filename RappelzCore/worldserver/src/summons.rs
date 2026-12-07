@@ -404,8 +404,9 @@ impl Session {
         })
     }
 
-    /// Accorde les fiches de créature avec les cartes possédées : nouvelles cartes (créature créée
-    /// au niveau 1 ou reprise avec sa carte après un échange) et cartes disparues (302).
+    /// Accorde les fiches de créature avec les cartes possédées : nouvelles cartes (créature reprise
+    /// avec sa carte après un échange ; carte vierge, ou créature créée au niveau 1 si
+    /// `Rappelz.BlankCreatureCards` = 0) et cartes disparues (302).
     pub async fn sync_pets(&mut self) -> Result<()> {
         let ctx = self.ctx.clone();
         let Some(g) = &self.in_game else { return Ok(()) };
@@ -416,6 +417,15 @@ impl Session {
             .filter_map(|i| ctx.data.items.get(&i.entry).map(|d| (i.guid, d.card_creature)).filter(|(_, c)| *c != 0))
             .collect();
         let gone: Vec<u32> = g.pets.iter().map(|p| p.card).filter(|c| !cards.iter().any(|(guid, _)| guid == c)).collect();
+        // Carte vierge réservée par un apprivoisement et sortie du sac (vendue, échangée, jetée).
+        let in_bag = |card: u32| g.items.iter().any(|i| i.guid == card && i.in_bag());
+        let reserved: Vec<u32> = {
+            let w = ctx.world.lock().unwrap();
+            w.tamings.values().filter(|t| t.guid == owner && !in_bag(t.card)).map(|t| t.card).collect()
+        };
+        for card in reserved {
+            ctx.world.lock().unwrap().taming_card_gone(card);
+        }
         let missing: Vec<(u32, u32)> = cards.into_iter().filter(|(c, _)| !g.pets.iter().any(|p| p.card == *c)).collect();
 
         for card in gone {
@@ -426,6 +436,7 @@ impl Session {
                 }
                 w.unsummon(summon_handle(card));
             }
+            self.ctx.world.lock().unwrap().taming_card_gone(card);
             self.in_game.as_mut().unwrap().pets.retain(|p| p.card != card);
             self.send(&game::Handle::<{ gid::TS_SC_REMOVE_SUMMON_INFO }>(ITEM_HANDLE_BASE + card));
         }
@@ -438,6 +449,8 @@ impl Session {
                     }
                     pet
                 }
+                // Carte vierge : elle se remplit par l'apprivoisement (taming.rs).
+                None if ctx.settings.blank_cards => continue,
                 None => {
                     let name = ctx.data.creatures.get(entry).map(|c| ctx.data.strings.get(c.name_id)).unwrap_or_default();
                     // Nom du paquet : 18 caractères utiles (char[19]).
@@ -448,7 +461,36 @@ impl Session {
             };
             self.send_pet(&pet);
             self.in_game.as_mut().unwrap().pets.push(pet);
+            // L'inventaire de connexion part avant les fiches : la carte reprend son `summon_code`.
+            if let Some(item) = self.in_game.as_ref().unwrap().items.iter().find(|i| i.guid == card).cloned() {
+                let info = self.item_info(&item);
+                self.send(&game::ScInventory { items: vec![info] });
+            }
         }
+        Ok(())
+    }
+
+    /// Apprivoisement réussi : la carte vierge reçoit la créature au niveau 1 (fiche 301, puis la
+    /// carte avec son `summon_code`).
+    pub(crate) async fn tame_card(&mut self, card: u32, entry: u32, name: String) -> Result<()> {
+        let ctx = self.ctx.clone();
+        let Some(g) = &self.in_game else { return Ok(()) };
+        let owner = g.character.guid;
+        let Some(item) = g.items.iter().find(|i| i.guid == card && i.in_bag()).cloned() else {
+            tracing::warn!("apprivoisement : carte {card} absente du sac de {owner}");
+            return Ok(());
+        };
+        if g.pets.iter().any(|p| p.card == card) || pets::by_card(&ctx.chars, card).await?.is_some() {
+            tracing::warn!("apprivoisement : carte {card} déjà remplie");
+            return Ok(());
+        }
+        // Nom du paquet : 18 caractères utiles (char[19]).
+        let pet = Pet { card, entry, level: 1, exp: 0, name: name.chars().take(18).collect(), slot: NOT_IN_FORMATION };
+        pets::insert(&ctx.chars, owner, &pet).await?;
+        self.send_pet(&pet);
+        self.in_game.as_mut().unwrap().pets.push(pet);
+        let info = self.item_info(&item);
+        self.send(&game::ScInventory { items: vec![info] });
         Ok(())
     }
 

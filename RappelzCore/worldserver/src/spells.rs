@@ -33,6 +33,21 @@ pub(crate) enum Action {
     State(StateDef),
     Summon { pet: Pet, run_speed: f32, attack_range: f32 },
     Unsummon { card: u32 },
+    Taming(crate::taming::Request),
+}
+
+/// Refus d'une demande de compétence : message du serveur, ou code affiché par le client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Text(&'static str),
+    /// Code RESULT de CASTING (FUN_009e30f0).
+    Code(u16),
+}
+
+impl From<&'static str> for Refusal {
+    fn from(text: &'static str) -> Self {
+        Refusal::Text(text)
+    }
 }
 
 /// Compétence apprise : (id, niveau, recharge totale, clé de recharge).
@@ -50,8 +65,13 @@ pub(crate) struct PendingSpell {
 }
 
 fn casting_payload(duration: u32) -> Vec<u8> {
+    casting_error_payload(duration, 0)
+}
+
+/// CASTING +0x30 durée, +0x34 erreur : une erreur non nulle affiche son texte et abandonne [O].
+fn casting_error_payload(duration: u32, error: u16) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u32(duration).u16(0).zeros(3);
+    w.u32(duration).u16(error).zeros(3);
     w.finish(0).body
 }
 
@@ -115,7 +135,7 @@ impl World {
                 Some(t) => t.motion.position(now),
                 None => return false,
             },
-            SpellKind::Physical | SpellKind::Magical | SpellKind::Curse => match self.monsters.get(&target).filter(|m| m.alive()) {
+            SpellKind::Physical | SpellKind::Magical | SpellKind::Curse | SpellKind::Taming => match self.monsters.get(&target).filter(|m| m.alive()) {
                 Some(m) => m.motion.position(now),
                 None => return false,
             },
@@ -197,6 +217,29 @@ impl World {
         Ok(())
     }
 
+    /// Refus affiché par le client : CASTING avec erreur, au lanceur seul.
+    pub(crate) fn cast_refused(&self, handle: u32, req: &game::CsSkill, error: u16) {
+        let packet = game::ScSkill {
+            skill_id: req.skill_id,
+            skill_level: req.skill_level,
+            caster: handle,
+            target: req.target,
+            x: req.x,
+            y: req.y,
+            z: req.z,
+            layer: req.layer,
+            skill_type: skill_type::CASTING,
+            hp_cost: 0,
+            mp_cost: 0,
+            // −1 : PV / PM du lanceur inchangés (§2).
+            caster_hp: -1,
+            caster_mp: -1,
+            payload: casting_error_payload(0, error),
+        }
+        .to_packet();
+        self.send_to(handle, packet);
+    }
+
     pub(crate) fn cancel_spell(&mut self, handle: u32) {
         let Some(c) = self.spells.remove(&handle) else { return };
         if let Some(packet) = self.spell_event(handle, &c, skill_type::CANCEL, 0, vec![0; 9]) {
@@ -242,12 +285,14 @@ impl World {
             Action::Effect | Action::State(_) => true,
             Action::Summon { pet, run_speed, attack_range } => self.summon(handle, pet, *run_speed, *attack_range),
             Action::Unsummon { card } => self.unsummon(summon_handle(*card)),
+            Action::Taming(r) => self.start_taming(handle, c.guid, c.target, r),
         };
         if !done {
             if let Some(packet) = self.spell_event(handle, &c, skill_type::CANCEL, 0, vec![0; 9]) {
                 self.broadcast_around(handle, &packet, true);
             }
-            self.notify(handle, "Invocation impossible.");
+            let why = if matches!(c.action, Action::Taming(_)) { "Apprivoisement impossible." } else { "Invocation impossible." };
+            self.notify(handle, why);
             return;
         }
         {
@@ -337,6 +382,8 @@ impl World {
             }
             // Genre 0 : sans message, 505 nomme déjà l'état ajouté ou retiré.
             SpellKind::Toggle => result_payload(c.target, true, 0),
+            // Le charme est annoncé par TS_SC_TAMING_INFO ; l'impact ne porte aucun message [D].
+            SpellKind::Taming => result_payload(c.target, true, 0),
             SpellKind::Summon | SpellKind::Unsummon => game::ScSkill::fire_payload(false, 0.0, 0, 1, &[]),
         };
         if let Some(packet) = self.spell_event(handle, &c, skill_type::FIRE, q.mp, payload) {
@@ -403,33 +450,41 @@ impl Session {
     /// TS_CS_SKILL d'une compétence de ce module. Répond par TS_SC_RESULT, plus un message si refusé.
     pub fn cast_spell(&mut self, req: &game::CsSkill, q: SpellQuote) {
         let outcome = self.try_cast_spell(req, q);
-        let result = if outcome.is_ok() { msg::result::SUCCESS } else { msg::result::ACCESS_DENIED };
-        self.send(&msg::ScResult { request: gid::TS_CS_SKILL, result, value: 0 });
-        if let (Err(why), Some(g)) = (outcome, &self.in_game) {
-            self.ctx.world.lock().unwrap().notify(g.handle, why);
+        let Some(handle) = self.in_game.as_ref().map(|g| g.handle) else { return };
+        match outcome {
+            Ok(()) => self.send(&msg::ScResult { request: gid::TS_CS_SKILL, result: msg::result::SUCCESS, value: 0 }),
+            Err(Refusal::Text(why)) => {
+                self.send(&msg::ScResult { request: gid::TS_CS_SKILL, result: msg::result::ACCESS_DENIED, value: 0 });
+                self.ctx.world.lock().unwrap().notify(handle, why);
+            }
+            // Le client affiche le texte du code reçu par CASTING, puis RESULT libère l'action.
+            Err(Refusal::Code(code)) => {
+                self.ctx.world.lock().unwrap().cast_refused(handle, req, code);
+                self.send(&msg::ScResult { request: gid::TS_CS_SKILL, result: code, value: 0 });
+            }
         }
     }
 
-    fn try_cast_spell(&self, req: &game::CsSkill, q: SpellQuote) -> Result<(), &'static str> {
+    fn try_cast_spell(&self, req: &game::CsSkill, q: SpellQuote) -> Result<(), Refusal> {
         let g = self.in_game.as_ref().ok_or("Hors du monde.")?;
         let known = crate::skills::learned(&g.character).ok().and_then(|s| s.get(&q.id).copied()).unwrap_or(0);
         if req.skill_level == 0 || req.skill_level > known {
-            return Err("Compétence non apprise.");
+            return Err("Compétence non apprise.".into());
         }
         if req.caster != g.handle || ![req.x, req.y, req.z].iter().all(|v| v.is_finite()) {
-            return Err("Demande invalide.");
+            return Err("Demande invalide.".into());
         }
         if !matches!(q.kind, SpellKind::Summon | SpellKind::Unsummon) {
             let held = crate::stats::profile(&self.ctx.data, &g.character, &g.items).held;
             if !self.ctx.data.spells.weapon_fits(q.id, held) {
-                return Err("Arme requise non équipée.");
+                return Err("Arme requise non équipée.".into());
             }
         }
         let action = match q.kind {
             SpellKind::Summon | SpellKind::Unsummon => {
                 let pet = self.pet_of(req.target).ok_or("Aucune carte de créature sélectionnée.")?;
                 if !g.items.iter().any(|i| i.guid == pet.card && i.in_bag()) {
-                    return Err("La carte doit être dans le sac.");
+                    return Err("La carte doit être dans le sac.".into());
                 }
                 if q.kind == SpellKind::Summon {
                     let creature = self.ctx.data.creatures.get(pet.entry);
@@ -440,12 +495,26 @@ impl Session {
                     Action::Unsummon { card: pet.card }
                 }
             }
+            SpellKind::Taming => {
+                let data = &self.ctx.data;
+                let blank: Vec<(u32, u32)> =
+                    g.items.iter().filter(|i| i.in_bag() && !g.pets.iter().any(|p| p.card == i.guid)).map(|i| (i.guid, i.entry)).collect();
+                let (card, creature) = self
+                    .ctx
+                    .world
+                    .lock()
+                    .unwrap()
+                    .taming_check(g.handle, req.target, &blank, |id| data.creatures.get(id).map(|c| c.card_id))
+                    .map_err(Refusal::Code)?;
+                let creature_name = data.creatures.get(creature).map(|c| data.strings.get(c.name_id).to_string()).unwrap_or_default();
+                Action::Taming(crate::taming::Request { card, creature, creature_name, bonus: q.ratio as f32 })
+            }
             _ => match q.state {
                 Some(s) => Action::State(self.ctx.data.states.get(s.id).ok_or("État non pris en charge.")?.clone()),
                 None => Action::Effect,
             },
         };
         let known = self.known_spells();
-        self.ctx.world.lock().unwrap().begin_spell(g.handle, g.character.guid, req.target, q, action, known)
+        Ok(self.ctx.world.lock().unwrap().begin_spell(g.handle, g.character.guid, req.target, q, action, known)?)
     }
 }
