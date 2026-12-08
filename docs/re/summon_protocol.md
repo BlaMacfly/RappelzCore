@@ -388,7 +388,7 @@ la créature étaient rejetés.
 | Riposte | le monstre frappé vise la créature ; ses coups lui retirent des PV (509 aussi envoyé au maître pour la fiche) |
 | Mort | plus d'attaque ni de cible ; renvoi (305 puis LEAVE) au bout de 5 s **[D]** ; PV pleins à la prochaine invocation |
 | Récompense | au maître **[D]** ; **la créature ne gagne pas encore d'EXP** |
-| Compétences de créature | lancement refusé (TS_SC_RESULT 400, code non nul : la machine du client se libère) ; apprentissage : §18 |
+| Compétences de créature | apprentissage : §18 ; lancement : §19. Le refus d'alors (TS_SC_RESULT 400 non nul) ne libérait pas la créature : le RESULT ne va qu'au personnage (§19.1) |
 
 Validation (MariaDB de test isolée, `rz-bot --summon --summon-attack`) : Yéti niveau 1 invoqué, attaque avec son handle, deux coups de 5,
 riposte du monstre (52 puis 49 : PV 100 → 48 → 0), renvoi 5 s plus tard ; le joueur ne part pas au combat. Tests unitaires : ordres
@@ -661,7 +661,8 @@ d'attaque de la créature.
   - toutes les lignes de créature ont `jp_ratio` 1 et `cenhance_max` 5 ;
   - 40002, 40042 et 44001 coûtent 1 JP par niveau sur les trois premiers niveaux.
 - **Lancement par la créature** [O] : FUN_0096b840 (SGameLocalCreature) envoie un 400 de 31 octets avec
-  `caster` = handle de la créature. Aucun contrôle de PM, de recharge ou de portée n'y figure.
+  `caster` = handle de la créature. Aucun contrôle de PM, de recharge ou de portée n'y figure ; ceux de
+  l'appelant sont au §19.
 
 ### 18.2 Implémentation RappelzCore
 
@@ -675,7 +676,7 @@ d'attaque de la créature.
 | Connexion | après le 301 de chaque carte : 1003 avec les JP, puis 403 complet (type 1) sur la créature |
 | 452 | 451 avec les compétences de la carte, vide si la carte n'a pas de créature |
 | Suppression | la carte détruite emporte ses lignes `pet_spell` |
-| Non fait | lancement d'une compétence par la créature (400 avec son handle : toujours refusé, §13.3) ; compétences de base données sans apprentissage [D, non retenu] ; enchantement de carte |
+| Non fait | compétences de base données sans apprentissage [D, non retenu] ; enchantement de carte. Lancement par la créature : §19 |
 
 Validation (MariaDB de test isolée, `rz-bot --summon-code 1801 --creature-learn … --card-skills`, Yéti niveau 1
 avec 3 JP posés en base) :
@@ -710,3 +711,124 @@ Tests unitaires :
 | FUN_00710e80 (niveaux de stade) : assembleur / appelants | `ev_af6fe3cf518f4e5cd175e0a44fd26c0946f8f1bf1ac80515b9b310fcee7bbed5` / `ev_32b969c4dcc685738849ef5902f9277ea89c0fdd773c0c1f84259bf4cde9e88a` |
 | FUN_007104d0 (fiche par carte) : pseudo-code / appelants | `ev_7407e3a62f4f993437128896263781ad8a7fd15fa42e62f43aa9184b4acb52cd` / `ev_d845289f24db058c64f4982a69e7557f8fad37701ba09f999dc124b6d6b016d1` |
 | FUN_006d2e60 (kind 0x16 → FUN_006cd320) : pseudo-code / appelés | `ev_fcbea5235e2a5efd24c35551e8aef307f4d76cbd22393a2b6ddcc8f4c383e1b3` / `ev_ef976b983b253f2390a926288a1a3b2007af021aecdcc393f74210da7ec7b519` |
+
+## 19. Lancement des compétences par la créature (2026-12-08)
+
+### 19.1 Constats
+
+- **Envoi** [O] :
+  - chaîne SIMSG 0x413 → FUN_006d1cc0 → FUN_006d8d40 → SInputSkill → FUN_00948460 → FUN_0098c130 (approche
+    jusqu'à portée) → FUN_00949030 → FUN_0096b840, qui envoie le 400 de 31 octets avec `caster` = handle de la
+    créature et le niveau en +0x1e ;
+  - sources du SIMSG 0x413 : l'IHM (FUN_0079c590 avec `isPlayer` = 0, handle de la créature et compétence connue
+    exigés, anti-répétition ; appelant 0x7700fa dans SUICreatureSkillWnd [D]) et la commande 5 de SGameWorld
+    (vfunc 0x288, FUN_00a49e30 → FUN_006c7250 ; émetteur non identifié [?]). Aucune IA de lancement automatique
+    observée.
+- **Contrôles du client** (FUN_006d1cc0, chemin créature) [O] :
+  - fiche de compétence présente (sinon texte 0x184) ;
+  - pas de verrou de recharge (slot+0x2c, sinon 0x14f) ;
+  - état de la créature (sinon 0x16f) ;
+  - cible trouvée (sinon 0x13e) ;
+  - **aucun contrôle de PM** : le coût n'est qu'affiché (FUN_0076d060) ;
+  - portée : db_skill +0x16 × 12, ou portée d'attaque si −1 ;
+  - cible (FUN_006c6f40) : la créature elle-même si db_skill +0xd ≠ 1, sinon la cible du joueur.
+- **401 reçu** [O] :
+  - routé par `caster` vers l'objet créature : FUN_006b06d0 → SGameLocalCreature vfunc 0x284 (FUN_00965e70) → machine
+    d'état FUN_009486c0, aux mêmes branches que celle du joueur (FUN_009457f0) ;
+  - CAST sans erreur → état 5 ; CAST en erreur 2 (TOO_FAR) avec la même compétence, le même niveau et la même cible →
+    nouvelle approche puis nouvel essai ; autre erreur → état 8 ; FIRE → état 7 (minuterie de 1 500 ms) ; CANCEL →
+    0xd ; COMPLETE → 8 ;
+  - libèrent la créature : FIRE, COMPLETE, CANCEL et CAST en erreur ;
+  - `caster_hp` / `caster_mp` sont appliqués à l'objet `caster` (FUN_006da6a0 en tête de FUN_006d2e60, puis
+    FUN_0094f830) sur CAST sans erreur, FIRE et REGION_FIRE. Il faut donc envoyer ceux de la créature ;
+  - FUN_00a2a7f0 lit `hp_cost`, `mp_cost`, `caster_hp` et `caster_mp` en i32 (paquet+0x20..+0x2c), la charge utile
+    commence en +0x30 : conforme à `rz-proto`.
+- **TS_SC_RESULT** [O] :
+  - FUN_006b0020 ne le remet qu'à l'objet objMgr+0xbc, c'est-à-dire **le personnage** (écrit au login, FUN_006af6d0) ;
+  - résultat 0 : ignoré, sauf FUN_0070d830 qui remet SSkillSlotMgr+0x24 du joueur à −1 ;
+  - résultat non nul : c'est la machine d'état **du joueur** qui passe à l'état 8, avec un texte pour quelques codes ;
+  - la créature n'est donc jamais libérée par un RESULT : **le refus du §13.3 (RESULT 400 non nul) était faux**.
+- **Erreurs affichées** [O] : FUN_009d3db0 → FUN_009e30f0(code), même table que pour le joueur
+  (`skill_protocol.md` §2.2). Pour une créature, le texte peut s'afficher deux fois (fenêtre 0x33) [D].
+- **Recharges** [O] :
+  - SCreatureSkillSlotMgr (gameMgr+0x6c, vtable 0xd33e7c), un slot de 0x38 octets par (compétence, handle) :
+    - +0xa total ; +0xe reste ; +0x1c début d'horloge ;
+    - +0x20 incantation ; +0x21 horloge armée ;
+    - +0x2c verrou ; +0x30 durée du verrou (ms) ; +0x34 début du verrou ;
+  - tick FUN_0070d4e0 ; total et reste sont multipliés par 10, donc en centièmes de seconde ;
+  - 403 sur la créature (FUN_006d27c0) :
+    - type 0 : FUN_0070c850 par compétence ;
+    - type 1 : suppression des slots du handle, réajout, puis SIMSG 0x426 (fenêtre 0x34) ;
+  - slot existant : total et reste copiés, +0x20 = +0x21 = 0 (**horloge effacée**), verrou intact. Slot nouveau avec
+    un reste non nul : verrou, début = maintenant + (reste − total) × 10, horloge armée ;
+  - FIRE (FUN_006cff80, 0x6d00bc) : FUN_0070d840 arme l'horloge (+0x21 = 1) et fixe son début et celui du verrou :
+    maintenant si le reste stocké est nul, sinon maintenant + (reste − total) × 10. FUN_0070c5b0 pose ensuite le
+    verrou pour total × 10 ms ;
+  - fin : verrou levé à l'échéance. À l'expiration d'une horloge armée, reste = 0 et SIMSG_UI_SKILL_TIME_UPDATE
+    (0x43a) ;
+  - horloges `creature02_clockbox%02d` / `creature02_quick_clockbox%02d` dessinées seulement si +0x21 = 1
+    (FUN_0076d060, FUN_007707f0) ;
+  - [D] conséquence : un 403 reçu après le FIRE efface l'horloge, verrou intact, et la fin de recharge n'est plus
+    annoncée. Reçu avant le FIRE avec reste = total, il ne change rien au départ de l'horloge ;
+  - relu dans le binaire : FUN_006b0020 (RESULT remis au seul objet objMgr+0xbc), FUN_0070c850 et FUN_0070d840. Le
+    rapport du sous-agent prévoyait une horloge « déjà écoulée » pour un reste nul au FIRE : c'est faux, elle part
+    du FIRE.
+- **Divers** :
+  - 404 = « OnAddedSkillList » (ajouts de compétences), pas une recharge [O] ;
+  - passifs de créature : non analysés [?]. FUN_0076fd00 ne sépare actives et passives que pour l'affichage [D].
+
+### 19.2 Implémentation RappelzCore
+
+| Élément | Choix |
+|---|---|
+| Demande | TS_CS_SKILL dont `caster` est le handle d'une créature du joueur (`creature_skills.rs`). Refus si la créature n'est pas à lui, n'est pas invoquée, est morte ou montée, si la compétence n'est pas apprise au niveau demandé (`pet_spell`) ou si son genre n'est pas encore pris en charge. Le refus « monté » du cavalier ne s'applique qu'à ses propres demandes |
+| Genres ouverts | dégâts physiques et magiques (cible unique, zone, coups multiples) et malédictions, tous sur des monstres : 112 des 477 compétences actives des arbres de créature. Soins, bénédictions et bascules (cibles joueur ou créature) restent refusés, comme les 355 compétences sans fiche prise en charge |
+| Déroulement | celui du joueur (`spells.rs`) : CASTING si la compétence a une incantation, FIRE, ou CANCEL. `caster` = créature, `caster_hp` / `caster_mp` = ceux de la créature. La créature ne suit plus son maître pendant l'incantation ; un déplacement, une attaque ou une cible perdue annule sans coût ni recharge |
+| Portée | `cast_range` × 12, ou portée d'attaque de la créature (db_creature `attack_range`) si −1, plus la marge de 45 habituelle |
+| Coût, puissance | PM **de la créature**, débités au FIRE. Puissance : règle provisoire selon le niveau, comme ses coups (attaque 12 + 4 × niveau, magie 10 + 2 × niveau), états compris **[D]** |
+| Recharge | propre à la créature (clé : handle de la créature et groupe de recharge). 403 type 0 au maître **avant** le FIRE, `target` = créature, reste = total. Le 403 de connexion (type 1) et celui de l'apprentissage portent aussi les recharges en cours |
+| Réponse | **aucun TS_SC_RESULT** pour une demande de créature. Refus : CASTING en erreur avec la créature pour lanceur, au maître seul. Codes 22 (recharge, texte 335) et 21 (PM, texte 305), affichés par le client ; sinon code 6, sans texte ni relance (≠ 2), et message du serveur |
+| Récompense | monstre tué par la compétence : au maître, comme les coups de la créature (EXP et JP partagés, créature invoquée comprise) **[D]** |
+| Régénération | créature invoquée hors combat : 5 % des PV et PM toutes les 3 s, 5 s après son dernier coup donné ou reçu ou sa dernière compétence, comme le joueur **[D]** |
+| Non fait | passifs de créature (aucun effet), soins et bénédictions de créature, IA de lancement côté serveur pour un client sans IA, code 2 (TOO_FAR) pour faire rapprocher la créature |
+
+Validation (MariaDB de test isolée, `rz-bot --summon --summon-code 1801 --creature-cast …`, Yéti passé au niveau 10 avec
+45105 et 40002 au niveau 1 dans `pet_spell`, Loup 719 posé par `.spawn` après l'invocation) :
+- 45105 : CASTING de 100 cs (`caster` = Yéti, PV 280, PM 140) ;
+- 403 type 0 avant le FIRE : 45105, total 1 500, reste 1 500 ;
+- FIRE : deux coups de 71 et 73 dégâts, loup tué, PM de la créature à 86 (coût 54), ceux du joueur inchangés ;
+- récompense : « Loup de Ullr vaincu : +5 EXP, +3 JP » au joueur et « Yéti : +5 EXP, +3 JP » ;
+- relance juste après le FIRE : CASTING en erreur 22 avec le Yéti pour lanceur, aucun RESULT ;
+- 40002 (passive) : erreur 6 et « Compétence de créature pas encore prise en charge. » ;
+- 45205 (non apprise) : erreur 6 et « Compétence non apprise par la créature. ».
+
+Données remises à leur état d'origine après le test.
+
+Test unitaire `creature_casts_with_its_own_mp_cooldown_and_rewards_its_master`. Il vérifie :
+- les PM et la recharge propres à la créature ;
+- le 403 avant le FIRE, avec reste = total ;
+- la récompense au maître ;
+- l'absence de suivi pendant l'incantation et l'annulation par une attaque ;
+- le refus en CASTING avec la créature pour lanceur, et les codes de refus ;
+- le refus d'une créature morte.
+
+**Non vérifié** :
+- le client graphique d'origine (barre de la créature, horloge de recharge, animation, double texte d'erreur) ;
+- la règle officielle de puissance et de récompense des compétences de créature ;
+- l'existence d'un RESULT officiel pour une demande de créature (inutile côté client).
+
+| Contenu | Evidence ID |
+|---|---|
+| FUN_0096b840 (envoi du 400) / FUN_00949030 | `ev_37dc7a953bafa9ac1ab3a63437f0045c7649f186895711bdb6039a78cbefc4bd` / `ev_51e0dbfe53fa01e80efaac8758f23b0c36d5922cccce296d7b4d98d565994984` |
+| FUN_006d1cc0 (contrôles) / FUN_0079c590 (IHM) | `ev_2acc253216d9b35356341a887d88f40ebc6b8ebb9cea26de41195edaf239bee7` / `ev_eefb5569cbdc29b9acef9145942389a53d06d9b92ba211d73aac562d272c37fb` |
+| FUN_006c6f40 (choix de la cible) | `ev_5c199628760abb273596175836e2c55cd2bf085fe369419f4ddabb738d2431ee` |
+| FUN_006b0020 / FUN_006b06d0 (RESULT au personnage, 401 au lanceur) ; objMgr+0xbc | `ev_7ed1327e53d4ae169e3b429f855cbc479d58029bc420d335dc665cc705e893ae` / `ev_0ec12f9a57d226ead4e4e77544a00fa6e7026c4d2706d880083f73812741d74d` |
+| FUN_00a47720 ; FUN_00965e70 (vfunc 0x284 de la créature) | `ev_d9426ceeab1e687619ba6db956708258a48ce8ac001f6f6af823c049b5b0ff3e` / `ev_d8f67b2ab280a34bf86f37df8088e335178f954fbbf892eef6d11b53f5d3260d` |
+| Machines d'état FUN_009486c0 (créature) / FUN_009457f0 (joueur) | `ev_25844b6ba406d15ee1da673b9462d3c44e9f69817658f8ec246173d96ab23a90` / `ev_7337f12b022cc02fa4b8ffb8ac75c42af99e289aae5c84c17647881e77adda92` |
+| FUN_006da6a0 (PV / PM du lanceur) ; FUN_0094f830, FUN_009e30f0, FUN_0070d830 | `ev_ba17d66adf24a5fcf1ee8fcf3fffced4685779bf1fac6b36d4eb0396aa522d77` / `ev_2818c00c6c9cdf1bc9b5b49d3036104d31b8a4ea1b68f788455e917bb3eaff6f` |
+| FUN_00a29bf0, FUN_006cf6b0 (RESULT) ; FUN_00a2a7f0 (parseur 401) | `ev_fd14f09a81f22b2250d4a8cf26a959b080df6f3eb3bc7442fd629e7e0045222c` / `ev_a32d7acc23c566a3e78f2f3a10a1c713e3fb67cd04d306aa794349b89fb65b12` |
+| FUN_006d27c0 (403 de la créature) / FUN_006cff80 (CAST / FIRE de la créature) | `ev_def122cd90aaa20f8703169e9d6899ba80c06935fa62b2b8efeb974551bfbee2` / `ev_257767ecece06a5a34b87081934f28a4132f1fc32a3a9b5fdce25b95ee1d66fc` |
+| Slots FUN_0070c850, FUN_0070d840, FUN_0070c5b0 / tick FUN_0070d4e0 | `ev_156e7d66aff974a2ab30bbbb782d225d10f0a0c455fc3ffb48f7112b89b41619` / `ev_40e1498e215b3132a8d33f04e295c544b5dd9ee6447b201cef0fab7e3153a435` |
+| Horloges FUN_0076d060, FUN_007707f0 / FUN_0076fd00 | `ev_183b857711c20f1fb93bd45b6ac391f222e588c988add2574bedea862ddc05a6` / `ev_fbb47acd092b1cad4d61a905ae25920f07e633b742df67d8018ecdf58a096bd1` |
+| Gestionnaire d'IHM FUN_009d3db0 (texte d'erreur) | `ev_d42a0d4beff30d3000d70a310f2b66179881c75bed853a2a19e7a50e3b5ef74f` |
+| Relecture FUN_006b0020, FUN_0070c850, FUN_0070d840 | `ev_6e078de1a1da72bb91cc25e01cf6479826b33a5ecefe96de7d41c68f63811181` |

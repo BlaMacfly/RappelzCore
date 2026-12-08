@@ -7,9 +7,12 @@
 //!   dans la fiche (FUN_00710e80) pour ses onglets et le filtre `job_lv` ;
 //! - dos de la carte : TS_CS_SUMMON_CARD_SKILL_LIST (452) → TS_SC_SKILL_LEVEL_LIST (451).
 //!
-//! Le lancement d'une compétence par la créature (TS_CS_SKILL avec son handle) reste refusé.
+//! Lancement par la créature (TS_CS_SKILL avec son handle, §19) : contrôles ici, déroulement dans
+//! `spells.rs` (dégâts physiques et magiques, malédictions sur les monstres).
 use crate::gameplay::InvItem;
 use crate::session::Session;
+use crate::spells::{Known, Refusal};
+use rz_rappelz::spells::{SpellKind, SpellQuote};
 use crate::summons::summon_handle;
 use anyhow::Result;
 use rz_database::pets::{self, Pet, PetProgress};
@@ -76,19 +79,37 @@ impl Session {
         Ok(())
     }
 
-    /// TS_SC_SKILL_LIST sur la créature : liste complète (`modification_type` 1) ou une compétence (0).
+    /// Compétences de la créature que `spells.rs` sait lancer : niveau, recharge et clé.
+    pub(crate) fn creature_known_spells(&self, card: u32) -> Vec<Known> {
+        self.creature_progress(card)
+            .skills
+            .into_iter()
+            .filter_map(|(id, level)| self.ctx.data.spells.quote(id, level).map(|q| (id, level, q.cooldown, q.group)))
+            .collect()
+    }
+
+    /// TS_SC_SKILL_LIST sur la créature : liste complète (`modification_type` 1) ou une compétence (0),
+    /// avec les recharges en cours.
     pub(crate) fn send_creature_skills(&self, card: u32, only: Option<u32>) {
         let progress = self.creature_progress(card);
+        let handle = summon_handle(card);
+        let cooldowns: std::collections::HashMap<u32, (u32, u32)> = {
+            let w = self.ctx.world.lock().unwrap();
+            self.creature_known_spells(card).into_iter().map(|(id, _, total, group)| (id, (total, w.cooldown_remaining(handle, group)))).collect()
+        };
         let skills = progress
             .skills
             .iter()
             .filter(|(id, _)| only.is_none_or(|o| o == **id))
-            .map(|(id, level)| game::SkillInfo {
-                skill_id: *id as i32,
-                base_skill_level: *level,
-                current_skill_level: *level,
-                total_cool_time: 0,
-                remain_cool_time: 0,
+            .map(|(id, level)| {
+                let (total, remain) = cooldowns.get(id).copied().unwrap_or_default();
+                game::SkillInfo {
+                    skill_id: *id as i32,
+                    base_skill_level: *level,
+                    current_skill_level: *level,
+                    total_cool_time: total,
+                    remain_cool_time: remain,
+                }
             })
             .collect();
         self.send(&game::ScSkillList { target: summon_handle(card), modification_type: u8::from(only.is_none()), skills });
@@ -147,6 +168,32 @@ impl Session {
         self.learning_result(true, &format!("{} apprend la compétence {id} au niveau {} ({cost} JP).", pet.name, quote.next));
         tracing::info!("créature {} (carte {}) : compétence {id} niveau {} pour {cost} JP, reste {jp}", pet.entry, pet.card, quote.next);
         Ok(())
+    }
+
+    /// TS_CS_SKILL dont le lanceur est une créature du joueur.
+    pub(crate) fn try_cast_creature_spell(&self, req: &game::CsSkill, q: SpellQuote) -> Result<(), Refusal> {
+        let g = self.in_game.as_ref().ok_or("Hors du monde.")?;
+        let pet = g.pets.iter().find(|p| summon_handle(p.card) == req.caster).ok_or("Demande invalide.")?;
+        if ![req.x, req.y, req.z].iter().all(|v| v.is_finite()) {
+            return Err("Demande invalide.".into());
+        }
+        let level = self.creature_progress(pet.card).skills.get(&q.id).copied().unwrap_or(0);
+        if req.skill_level == 0 || req.skill_level > level {
+            return Err("Compétence non apprise par la créature.".into());
+        }
+        // Cibles monstres seulement : soins, bénédictions et bascules visent des joueurs ou la créature.
+        if !matches!(q.kind, SpellKind::Physical | SpellKind::Magical | SpellKind::Curse) {
+            return Err("Compétence de créature pas encore prise en charge.".into());
+        }
+        let action = self.effect_action(&q)?;
+        let known = self.creature_known_spells(pet.card);
+        let mut w = self.ctx.world.lock().unwrap();
+        match w.summons.get(&req.caster) {
+            None => return Err("La créature n'est pas invoquée.".into()),
+            Some(s) if s.ridden.is_some() => return Err("Impossible : la créature est montée.".into()),
+            Some(_) => {}
+        }
+        Ok(w.begin_spell(req.caster, req.caster, req.target, q, action, known)?)
     }
 
     /// Carte renvoyée (207) pour que le client relise ses niveaux de stade (après un 301 ou un niveau).

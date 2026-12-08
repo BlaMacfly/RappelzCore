@@ -7,6 +7,11 @@
 //!
 //! Valeur avant défense = formule d'info-bulle du client, avec l'attaque envoyée dans
 //! TS_SC_STAT_INFO. Défense et ±10 % : règle provisoire du combat de base (absente du client).
+//!
+//! Le lanceur est un joueur ou une créature invoquée (TS_CS_SKILL avec le handle de la créature,
+//! docs/re/summon_protocol.md §19) : la créature est vue par son maître, qui reçoit ses refus et
+//! ses recharges et touche la récompense. Le client ne remet TS_SC_RESULT qu'au personnage : une
+//! demande de créature n'en reçoit pas, et son refus passe par un CASTING en erreur.
 
 use rz_database::pets::Pet;
 use rz_proto::msg::{self, Message};
@@ -52,6 +57,46 @@ impl From<&'static str> for Refusal {
 
 /// Compétence apprise : (id, niveau, recharge totale, clé de recharge).
 pub(crate) type Known = (u32, u8, u32, u32);
+
+/// Refus de `begin_spell` qui ont un code d'incantation affiché par le client.
+pub(crate) const COOL_TIME_TEXT: &str = "Compétence en recharge.";
+pub(crate) const NOT_ENOUGH_MP_TEXT: &str = "PM insuffisants.";
+
+/// Codes CASTING (skill_protocol.md §2.2) [O].
+pub(crate) mod casting_error {
+    /// Texte 305.
+    pub const NOT_ENOUGH_MP: u16 = 21;
+    /// Texte 335.
+    pub const COOL_TIME: u16 = 22;
+    /// Aucun texte ni relance (≠ 2, TOO_FAR) : la machine d'état se libère seulement [O].
+    pub const SILENT: u16 = rz_proto::msg::result::ACCESS_DENIED;
+}
+
+/// Code CASTING d'un refus en texte, s'il en a un : le client affiche alors son propre texte.
+pub(crate) fn casting_code(why: &str) -> Option<u16> {
+    match why {
+        COOL_TIME_TEXT => Some(casting_error::COOL_TIME),
+        NOT_ENOUGH_MP_TEXT => Some(casting_error::NOT_ENOUGH_MP),
+        _ => None,
+    }
+}
+
+/// Lanceur d'une compétence : joueur, ou créature invoquée vivante et non montée.
+#[derive(Clone, Copy, Debug)]
+struct Caster {
+    x: f32,
+    y: f32,
+    z: f32,
+    layer: u8,
+    hp: i32,
+    mp: i32,
+    moving: bool,
+    attacking: bool,
+    /// Portée d'une compétence sans `cast_range` (−1) : portée d'attaque du lanceur [O, FUN_006d1cc0].
+    melee: f32,
+    /// Joueur qui voit pour lui : lui-même, ou le maître de la créature.
+    viewer: u32,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PendingSpell {
@@ -101,8 +146,48 @@ fn heal_payload(target: u32, hp: i32, amount: i32) -> Vec<u8> {
 }
 
 impl World {
+    fn caster(&self, handle: u32) -> Option<Caster> {
+        let now = self.now();
+        if let Some(p) = self.players.get(&handle) {
+            let (x, y) = p.motion.position(now);
+            let moving = !p.motion.remaining_points(now).is_empty();
+            return Some(Caster {
+                x,
+                y,
+                z: p.z,
+                layer: p.layer,
+                hp: p.hp,
+                mp: p.mp,
+                moving,
+                attacking: p.attack_target.is_some(),
+                melee: MELEE_RANGE,
+                viewer: handle,
+            });
+        }
+        let s = self.summons.get(&handle).filter(|s| s.ridden.is_none())?;
+        let (x, y) = s.motion.position(now);
+        let moving = !s.motion.remaining_points(now).is_empty();
+        Some(Caster {
+            x,
+            y,
+            z: 0.0,
+            layer: s.layer,
+            hp: s.hp,
+            mp: s.mp,
+            moving,
+            attacking: s.attack_target.is_some(),
+            melee: s.attack_range,
+            viewer: s.master,
+        })
+    }
+
+    /// Joueur qui reçoit les refus, recharges et récompenses du lanceur.
+    pub(crate) fn caster_owner(&self, handle: u32) -> u32 {
+        self.summons.get(&handle).map_or(handle, |s| s.master)
+    }
+
     fn spell_event(&self, caster: u32, c: &PendingSpell, skill_type: u8, mp_cost: i32, payload: Vec<u8>) -> Option<RawPacket> {
-        let p = self.players.get(&caster)?;
+        let p = self.caster(caster)?;
         let (x, y, z, layer) = c.position;
         Some(
             game::ScSkill {
@@ -127,7 +212,7 @@ impl World {
 
     /// Cible encore valable : vivante, visible, sur la même couche et à portée.
     fn spell_target_ok(&self, caster: u32, target: u32, q: &SpellQuote) -> bool {
-        let Some(p) = self.players.get(&caster) else { return false };
+        let Some(p) = self.caster(caster) else { return false };
         let now = self.now();
         let position = match q.kind {
             SpellKind::Summon | SpellKind::Unsummon => return true,
@@ -143,20 +228,19 @@ impl World {
         if q.self_only {
             return target == caster;
         }
-        let (x, y) = p.motion.position(now);
-        let range = q.range.unwrap_or(MELEE_RANGE) + RANGE_SLACK;
-        self.can_see(caster, target, now) && ((x - position.0).powi(2) + (y - position.1).powi(2)).sqrt() <= range
+        let range = q.range.unwrap_or(p.melee) + RANGE_SLACK;
+        self.can_see(p.viewer, target, now) && ((p.x - position.0).powi(2) + (p.y - position.1).powi(2)).sqrt() <= range
     }
 
-    /// Monstres visibles dans la zone, la cible principale d'abord puis du plus proche au plus
-    /// lointain.
-    fn area_targets(&self, caster: u32, target: u32, area: Area) -> Vec<u32> {
+    /// Monstres visibles (par `viewer`) dans la zone, la cible principale d'abord puis du plus
+    /// proche au plus lointain.
+    fn area_targets(&self, viewer: u32, target: u32, area: Area) -> Vec<u32> {
         let now = self.now();
         let Some((x, y)) = self.monsters.get(&target).map(|m| m.motion.position(now)) else { return Vec::new() };
         let mut found: Vec<(f32, u32)> = self
             .monsters
             .iter()
-            .filter(|(h, m)| m.alive() && self.can_see(caster, **h, now))
+            .filter(|(h, m)| m.alive() && self.can_see(viewer, **h, now))
             .map(|(h, m)| {
                 let p = m.motion.position(now);
                 (if *h == target { -1.0 } else { ((p.0 - x).powi(2) + (p.1 - y).powi(2)).sqrt() }, *h)
@@ -183,33 +267,36 @@ impl World {
             (q.mp, q.cast) = (0, 0);
         }
         self.cast_cooldowns.retain(|_, end| *end > now);
-        let p = self.players.get(&handle).filter(|p| p.guid == guid).ok_or("Hors du monde.")?;
+        // `guid` : personnage du joueur, ou handle de la créature (clé de ses recharges).
+        if self.players.get(&handle).is_some_and(|p| p.guid != guid) {
+            return Err("Hors du monde.");
+        }
+        let p = self.caster(handle).ok_or("Hors du monde.")?;
         if p.hp <= 0 {
-            return Err("Vous êtes mort.");
+            return Err(if p.viewer == handle { "Vous êtes mort." } else { "La créature est morte." });
         }
         if p.mp < q.mp {
-            return Err("PM insuffisants.");
+            return Err(NOT_ENOUGH_MP_TEXT);
         }
         if self.casts.contains_key(&handle) || self.spells.contains_key(&handle) {
             return Err("Une compétence est déjà en cours.");
         }
         if (!off && self.cast_cooldowns.contains_key(&(guid, q.group))) || self.cast_cooldowns.len() >= 8192 {
-            return Err("Compétence en recharge.");
+            return Err(COOL_TIME_TEXT);
         }
-        if q.cast > 0 && !p.motion.remaining_points(self.now()).is_empty() {
+        if q.cast > 0 && p.moving {
             return Err("Impossible en se déplaçant.");
         }
         if !self.spell_target_ok(handle, target, &q) {
             return Err("Cible invalide ou hors de portée.");
         }
-        let (x, y) = p.motion.position(self.now());
-        let position = (x, y, p.z, p.layer);
+        let position = (p.x, p.y, p.z, p.layer);
         let pending = PendingSpell { guid, target, position, end: now + u64::from(q.cast), quote: q, action, known };
         if q.cast == 0 {
             self.fire_spell(handle, pending);
             return Ok(());
         }
-        self.players.get_mut(&handle).unwrap().attack_target = None;
+        self.stop_attacking(handle);
         if let Some(packet) = self.spell_event(handle, &pending, skill_type::CASTING, 0, casting_payload(q.cast)) {
             self.broadcast_around(handle, &packet, true);
         }
@@ -217,12 +304,20 @@ impl World {
         Ok(())
     }
 
-    /// Refus affiché par le client : CASTING avec erreur, au lanceur seul.
+    fn stop_attacking(&mut self, handle: u32) {
+        if let Some(p) = self.players.get_mut(&handle) {
+            p.attack_target = None;
+        } else if let Some(s) = self.summons.get_mut(&handle) {
+            s.attack_target = None;
+        }
+    }
+
+    /// Refus affiché par le client : CASTING avec erreur (lanceur de la demande), au joueur seul.
     pub(crate) fn cast_refused(&self, handle: u32, req: &game::CsSkill, error: u16) {
         let packet = game::ScSkill {
             skill_id: req.skill_id,
             skill_level: req.skill_level,
-            caster: handle,
+            caster: req.caster,
             target: req.target,
             x: req.x,
             y: req.y,
@@ -258,16 +353,16 @@ impl World {
         handles.sort_by_key(|h| (self.spells[h].end, *h));
         for h in handles {
             let Some(c) = self.spells.get(&h) else { continue };
-            let valid = self.players.get(&h).is_some_and(|p| {
-                let (x, y) = p.motion.position(self.now());
-                p.guid == c.guid
-                    && p.hp > 0
-                    && p.layer == c.position.3
-                    && p.mp >= c.quote.mp
-                    && p.attack_target.is_none()
-                    && (x - c.position.0).abs() < 0.01
-                    && (y - c.position.1).abs() < 0.01
-            }) && self.spell_target_ok(h, c.target, &c.quote);
+            let valid = self.players.get(&h).is_none_or(|p| p.guid == c.guid)
+                && self.caster(h).is_some_and(|p| {
+                    p.hp > 0
+                        && p.layer == c.position.3
+                        && p.mp >= c.quote.mp
+                        && !p.attacking
+                        && (p.x - c.position.0).abs() < 0.01
+                        && (p.y - c.position.1).abs() < 0.01
+                })
+                && self.spell_target_ok(h, c.target, &c.quote);
             if !valid {
                 self.cancel_spell(h);
             } else if now >= c.end {
@@ -295,12 +390,15 @@ impl World {
             self.notify(handle, why);
             return;
         }
-        {
-            let p = self.players.get_mut(&handle).unwrap();
+        if let Some(p) = self.players.get_mut(&handle) {
             p.mp = (p.mp - q.mp).max(0);
             p.enter.creature.mp = p.mp;
             p.last_combat = now as u32;
+        } else if let Some(s) = self.summons.get_mut(&handle) {
+            s.mp = (s.mp - q.mp).max(0);
+            s.last_combat = now as u32;
         }
+        let owner = self.caster_owner(handle);
         let power = self.power_of(handle, q.kind != SpellKind::Physical);
         let level_now = self.now();
         let mut killed = Vec::new();
@@ -321,7 +419,7 @@ impl World {
                     // Les compteurs de FIRE tiennent sur un octet.
                     Some(area) => {
                         let most = area.max_targets.min(255 / q.hits.max(1));
-                        self.area_targets(handle, c.target, Area { max_targets: most, ..area })
+                        self.area_targets(owner, c.target, Area { max_targets: most, ..area })
                     }
                     None => vec![c.target],
                 };
@@ -386,6 +484,29 @@ impl World {
             SpellKind::Taming => result_payload(c.target, true, 0),
             SpellKind::Summon | SpellKind::Unsummon => game::ScSkill::fire_payload(false, 0.0, 0, 1, &[]),
         };
+        // Recharge commune : totaux et restes des compétences apprises du même groupe.
+        if q.cooldown > 0 {
+            self.cast_cooldowns.insert((c.guid, q.group), now + u64::from(q.cooldown));
+        }
+        let skills: Vec<game::SkillInfo> = c
+            .known
+            .iter()
+            .filter(|k| k.3 == q.group)
+            .map(|(id, level, total, group)| game::SkillInfo {
+                skill_id: *id as i32,
+                base_skill_level: *level,
+                current_skill_level: *level,
+                total_cool_time: *total,
+                remain_cool_time: self.cooldown_remaining(c.guid, *group),
+            })
+            .collect();
+        let list = (!skills.is_empty()).then(|| game::ScSkillList { target: handle, modification_type: 0, skills }.to_packet());
+        // Créature : un 403 reçu après le FIRE efface l'horloge de recharge (verrou intact). Le 403 part
+        // donc avant ; avec reste = total, l'horloge part du FIRE comme avec un reste nul [O, §19].
+        let creature = owner != handle;
+        if let (true, Some(list)) = (creature, &list) {
+            self.send_to(owner, list.clone());
+        }
         if let Some(packet) = self.spell_event(handle, &c, skill_type::FIRE, q.mp, payload) {
             self.broadcast_around(handle, &packet, true);
         }
@@ -410,32 +531,41 @@ impl World {
                 }
             }
         }
-        if q.cooldown > 0 {
-            self.cast_cooldowns.insert((c.guid, q.group), now + u64::from(q.cooldown));
+        if let (false, Some(list)) = (creature, list) {
+            self.send_to(owner, list);
         }
-        // Recharge commune : totaux et restes des compétences apprises du même groupe.
-        let skills: Vec<game::SkillInfo> = c
-            .known
-            .iter()
-            .filter(|k| k.3 == q.group)
-            .map(|(id, level, total, group)| game::SkillInfo {
-                skill_id: *id as i32,
-                base_skill_level: *level,
-                current_skill_level: *level,
-                total_cool_time: *total,
-                remain_cool_time: self.cooldown_remaining(c.guid, *group),
-            })
-            .collect();
-        if !skills.is_empty() {
-            self.send_to(handle, game::ScSkillList { target: handle, modification_type: 0, skills }.to_packet());
-        }
+        // Monstre tué par une créature : récompense au maître, comme ses coups [D].
         for m in killed {
-            self.kill_monster(m, handle, level_now);
+            self.kill_monster(m, owner, level_now);
         }
     }
 }
 
 impl Session {
+    /// Effet simple : état à poser, ou dégâts / soins seuls.
+    pub(crate) fn effect_action(&self, q: &SpellQuote) -> Result<Action, Refusal> {
+        Ok(match q.state {
+            Some(s) => Action::State(self.ctx.data.states.get(s.id).ok_or("État non pris en charge.")?.clone()),
+            None => Action::Effect,
+        })
+    }
+
+    /// Refus d'une demande de créature : CASTING en erreur avec la créature pour lanceur, seul refus
+    /// que sa machine d'état traite (TS_SC_RESULT ne va qu'au personnage, §19). Code à texte client
+    /// (PM, recharge) quand il existe, sinon code muet et message du serveur.
+    pub(crate) fn refuse_creature_cast(&self, req: &game::CsSkill, refusal: Refusal) {
+        let Some(handle) = self.in_game.as_ref().map(|g| g.handle) else { return };
+        let (code, text) = match refusal {
+            Refusal::Code(code) => (code, None),
+            Refusal::Text(why) => casting_code(why).map_or((casting_error::SILENT, Some(why)), |code| (code, None)),
+        };
+        let w = self.ctx.world.lock().unwrap();
+        w.cast_refused(handle, req, code);
+        if let Some(text) = text {
+            w.notify(handle, text);
+        }
+    }
+
     /// Compétence prise en charge par ce module : niveau appris, recharge et clé.
     pub(crate) fn known_spells(&self) -> Vec<Known> {
         let Some(levels) = self.in_game.as_ref().and_then(|g| crate::skills::learned(&g.character).ok()) else {
@@ -451,6 +581,12 @@ impl Session {
     pub fn cast_spell(&mut self, req: &game::CsSkill, q: SpellQuote) {
         let outcome = self.try_cast_spell(req, q);
         let Some(handle) = self.in_game.as_ref().map(|g| g.handle) else { return };
+        if req.caster != handle {
+            if let Err(refusal) = outcome {
+                self.refuse_creature_cast(req, refusal);
+            }
+            return;
+        }
         match outcome {
             Ok(()) => self.send(&msg::ScResult { request: gid::TS_CS_SKILL, result: msg::result::SUCCESS, value: 0 }),
             Err(Refusal::Text(why)) => {
@@ -467,6 +603,9 @@ impl Session {
 
     fn try_cast_spell(&self, req: &game::CsSkill, q: SpellQuote) -> Result<(), Refusal> {
         let g = self.in_game.as_ref().ok_or("Hors du monde.")?;
+        if req.caster != g.handle {
+            return self.try_cast_creature_spell(req, q);
+        }
         let known = crate::skills::learned(&g.character).ok().and_then(|s| s.get(&q.id).copied()).unwrap_or(0);
         if req.skill_level == 0 || req.skill_level > known {
             return Err("Compétence non apprise.".into());
@@ -509,10 +648,7 @@ impl Session {
                 let creature_name = data.creatures.get(creature).map(|c| data.strings.get(c.name_id).to_string()).unwrap_or_default();
                 Action::Taming(crate::taming::Request { card, creature, creature_name, bonus: q.ratio as f32 })
             }
-            _ => match q.state {
-                Some(s) => Action::State(self.ctx.data.states.get(s.id).ok_or("État non pris en charge.")?.clone()),
-                None => Action::Effect,
-            },
+            _ => self.effect_action(&q)?,
         };
         let known = self.known_spells();
         Ok(self.ctx.world.lock().unwrap().begin_spell(g.handle, g.character.guid, req.target, q, action, known)?)

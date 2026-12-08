@@ -376,7 +376,8 @@ impl Session {
             }
             gid::TS_CS_SKILL => {
                 let req = game::CsSkill::from_packet(&p)?;
-                if crate::mount::forbidden_skill(req.skill_id) && self.refuse_if_riding(handle) {
+                // Demande de la créature (montée ou non) : refusée par son propre chemin (spells.rs).
+                if req.caster == handle && crate::mount::forbidden_skill(req.skill_id) && self.refuse_if_riding(handle) {
                     self.send(&rz_proto::msg::ScResult { request: gid::TS_CS_SKILL, result: rz_proto::msg::result::ACCESS_DENIED, value: 0 });
                     return Ok(());
                 }

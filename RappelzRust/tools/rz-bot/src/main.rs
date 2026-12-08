@@ -120,6 +120,10 @@ struct Cli {
     /// Demande la liste du dos de la carte choisie (TS_CS_SUMMON_CARD_SKILL_LIST 452 → 451).
     #[arg(long)]
     card_skills: bool,
+    /// Avec --summon : la créature lance cette compétence (TS_CS_SKILL avec son handle, au niveau
+    /// appris) sur le premier monstre visible, puis une seconde fois juste après le FIRE (recharge).
+    #[arg(long)]
+    creature_cast: Option<u16>,
     /// Jette au sol le premier objet du sac (TS_CS_DROP_ITEM).
     #[arg(long)]
     drop: bool,
@@ -344,6 +348,8 @@ async fn main() -> Result<()> {
     let mut creature_levels = std::collections::HashMap::<u32, std::collections::HashMap<i32, u8>>::new();
     let mut learn_queue: std::collections::VecDeque<i32> = cli.creature_learn.iter().copied().collect();
     let mut learner = None::<u32>;
+    // Lancement par la créature : handle de notre créature invoquée, demandes envoyées.
+    let (mut my_summon, mut creature_casts) = (None::<u32>, 0u8);
     let mut summoning = false;
     let skill = |skill_id: u16, caster: u32, target: u32| game::CsSkill { skill_id, caster, target, x: 0.0, y: 0.0, z: 0.0, layer: 0, skill_level: 1 };
     // Échange : partenaire, verrous et confirmations vus.
@@ -409,6 +415,12 @@ async fn main() -> Result<()> {
                     let id = rz_rappelz::rdb::monster_id_decode(monster_id);
                     tracing::info!("[monde] monstre {h} visible (id {id}, {} PV)", creature.hp);
                     first_monster.get_or_insert(h);
+                    if let (Some(id), Some(c), 0) = (cli.creature_cast, my_summon, creature_casts) {
+                        creature_casts = 1;
+                        let level = creature_levels.get(&c).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
+                        tracing::info!("[compétence créature] {c} lance {id} niveau {level} sur {h}");
+                        w.send(&game::CsSkill { skill_level: level, ..skill(id, c, h) }).await?;
+                    }
                     if let (Some(id), None, true) = (cli.cast, cast_target, cli.cast_on.is_none_or(|on| on == id)) {
                         cast_target = Some(h);
                         w.send(&skill(id, lr.handle, h)).await?;
@@ -424,6 +436,15 @@ async fn main() -> Result<()> {
                 }
                 (h, EnterKind::Summon { creature, master, code, name, .. }) => {
                     tracing::info!("[invocation] {name} (créature {code}, niveau {}, handle {h}) de {master} apparaît", creature.level);
+                    if master == lr.handle {
+                        my_summon = Some(h);
+                        if let (Some(id), Some(m), 0) = (cli.creature_cast, first_monster, creature_casts) {
+                            creature_casts = 1;
+                            let level = creature_levels.get(&h).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
+                            tracing::info!("[compétence créature] {h} lance {id} niveau {level} sur {m}");
+                            w.send(&game::CsSkill { skill_level: level, ..skill(id, h, m) }).await?;
+                        }
+                    }
                     if let (true, Some(m)) = (cli.summon_attack && master == lr.handle, first_monster) {
                         tracing::info!("[invocation] la créature attaque {m}");
                         w.send(&game::CsAttackRequest { handle: h, target_handle: m }).await?;
@@ -510,6 +531,21 @@ async fn main() -> Result<()> {
                 // Impact : PV finaux en +5, montant en +9 (soin) ou +0xa (dégâts).
                 let hit = s.payload.get(9).copied();
                 let error = s.payload.get(4..6).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                if s.caster != lr.handle {
+                    // Refus d'une demande de créature : CASTING en erreur (aucun TS_SC_RESULT).
+                    if phase == "CASTING" && error != 0 {
+                        tracing::info!("[compétence créature] {} refusée à {} : erreur {error}", s.skill_id, s.caster);
+                    } else {
+                        tracing::info!("[compétence créature] {} {phase} lancée par {} sur {} (PV {}, PM {})", s.skill_id, s.caster, s.target, s.caster_hp, s.caster_mp);
+                    }
+                    // Seconde demande juste après le FIRE : la recharge doit la refuser.
+                    if let (Some(id), "FIRE", 1) = (cli.creature_cast, phase, creature_casts) {
+                        creature_casts = 2;
+                        let level = creature_levels.get(&s.caster).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
+                        tracing::info!("[compétence créature] {} relance {id} (recharge attendue)", s.caster);
+                        w.send(&game::CsSkill { skill_level: level, ..skill(id, s.caster, s.target) }).await?;
+                    }
+                }
                 match (phase, hit) {
                     ("CASTING", _) if error != 0 => tracing::info!("[compétence] {} CASTING refusé : erreur {error}", s.skill_id),
                     ("CASTING", _) => tracing::info!("[compétence] {} CASTING {} cs", s.skill_id, int(0)),
@@ -781,6 +817,11 @@ async fn main() -> Result<()> {
                 if card_of.contains_key(&l.target) {
                     let list: Vec<(i32, u8)> = l.skills.iter().map(|s| (s.skill_id, s.current_skill_level)).collect();
                     tracing::info!("[compétences créature] {} (type {}) : {list:?}", l.target, l.modification_type);
+                    let cool: Vec<(i32, u32, u32)> =
+                        l.skills.iter().filter(|s| s.remain_cool_time > 0).map(|s| (s.skill_id, s.total_cool_time, s.remain_cool_time)).collect();
+                    if !cool.is_empty() {
+                        tracing::info!("[compétences créature] recharges (id, total, reste) en cs : {cool:?}");
+                    }
                     let known = creature_levels.entry(l.target).or_default();
                     if l.modification_type == 1 {
                         known.clear();

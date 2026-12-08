@@ -23,6 +23,11 @@ impl Session {
         let Some(g) = &self.in_game else {
             return;
         };
+        // Lanceur créature : seules les compétences de `spells.rs` lui sont ouvertes.
+        if request.caster != g.handle {
+            self.refuse_creature_cast(&request, "Compétence de créature pas encore prise en charge.".into());
+            return;
+        }
         let levels = learned(&g.character).ok();
         let quote = self
             .ctx

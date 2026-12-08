@@ -4,8 +4,8 @@
 //!
 //! Socle actuel : fiches (301), formation (303/324), invoquer, renvoyer, suivi du maître,
 //! visibilité, combat, EXP. L'incantation de 4001 / 4002 est dans `spells.rs`, le renommage dans
-//! `rename.rs`, l'évolution dans `evolution.rs`, la monture dans `mount.rs`. Pas encore : compétences de
-//! créature, équipement.
+//! `rename.rs`, l'évolution dans `evolution.rs`, la monture dans `mount.rs`, l'apprentissage dans
+//! `creature_skills.rs` et le lancement de ses compétences dans `spells.rs`. Pas encore : équipement.
 //!
 //! Le client pilote lui-même sa créature (docs/re/summon_protocol.md §13) : attaque, déplacement
 //! et annulation arrivent avec le handle de la créature. Le serveur ne la déplace que tant que le
@@ -75,6 +75,8 @@ pub struct SummonEntity {
     vitals_again: Option<u32>,
     /// Montée par son maître (`mount.rs`).
     pub ridden: Option<crate::mount::Ridden>,
+    /// Dernier coup donné, reçu ou compétence lancée (centièmes) : régénération ensuite, comme le joueur.
+    pub last_combat: u32,
 }
 
 impl World {
@@ -135,6 +137,7 @@ impl World {
                 dead_since: None,
                 vitals_again: None,
                 ridden: None,
+                last_combat: 0,
             },
         );
         self.update_visibility();
@@ -272,6 +275,7 @@ impl World {
             let (s_hp, s_mp) = {
                 let s = self.summons.get_mut(&h).unwrap();
                 s.next_attack = now + delay;
+                s.last_combat = now;
                 (s.hp, s.mp)
             };
             let m = self.monsters.get_mut(&mh).unwrap();
@@ -305,6 +309,24 @@ impl World {
         }
     }
 
+    /// Régénération des créatures invoquées hors combat : même règle provisoire que le joueur
+    /// (5 % des PV et PM, 5 s après le dernier combat) [D].
+    pub(crate) fn regen_summons(&mut self, now: u32) {
+        let mut packets = Vec::new();
+        for s in self.summons.values_mut() {
+            if s.hp <= 0 || now.saturating_sub(s.last_combat) < 500 || (s.hp >= s.max_hp && s.mp >= s.max_mp) {
+                continue;
+            }
+            s.hp = (s.hp + (s.max_hp / 20).max(1)).min(s.max_hp);
+            s.mp = (s.mp + (s.max_mp / 20).max(1)).min(s.max_mp);
+            packets.push((s.handle, s.master, Self::hpmp_packet(s.handle, s.hp, s.max_hp, s.mp, s.max_mp, 0)));
+        }
+        for (h, master, packet) in packets {
+            self.broadcast_around(h, &packet, false);
+            self.to_master(master, h, packet);
+        }
+    }
+
     /// Coup d'un monstre sur une créature.
     pub(crate) fn hit_summon(&mut self, mh: u32, h: u32, attack: i32, delay: u32, now: u32) {
         let Some(s) = self.summons.get(&h) else { return };
@@ -313,6 +335,7 @@ impl World {
         let (m_hp, m_mp) = self.monsters.get(&mh).map_or((0, 0), |m| (m.hp, m.info.mp));
         let s = self.summons.get_mut(&h).unwrap();
         s.hp = (s.hp - damage).max(0);
+        s.last_combat = now;
         let (hp, max_hp, mp, max_mp, master) = (s.hp, s.max_hp, s.mp, s.max_mp, s.master);
         let event = game::ScAttackEvent {
             attacker: mh,
@@ -376,8 +399,8 @@ impl World {
                 }
                 continue;
             }
-            // Le client conduit sa créature, ou elle combat : pas de suivi serveur.
-            if s.client_driven || s.attack_target.is_some() {
+            // Le client conduit sa créature, elle combat ou incante : pas de suivi serveur.
+            if s.client_driven || s.attack_target.is_some() || self.spells.contains_key(&h) {
                 continue;
             }
             let (mx, my) = p.motion.position(now);

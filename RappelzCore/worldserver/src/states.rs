@@ -110,8 +110,17 @@ impl World {
         self.broadcast_around(bearer, &packet.to_packet(), false);
     }
 
-    /// Attaque (physique ou magique) effective d'un joueur.
+    /// Attaque (physique ou magique) effective d'un joueur ou d'une créature invoquée (règle
+    /// provisoire selon son niveau, comme ses coups).
     pub(crate) fn power_of(&self, player: u32, magical: bool) -> i32 {
+        if let Some(s) = self.summons.get(&player) {
+            let level = s.level.min(255) as u8;
+            return if magical {
+                self.stat(player, Stat::MagicAttack, magic_for(level))
+            } else {
+                self.stat(player, Stat::Attack, crate::gameplay::attack_for(level))
+            };
+        }
         let Some(p) = self.players.get(&player) else { return 0 };
         if magical {
             self.stat(player, Stat::MagicAttack, magic_for(p.enter.creature.level.clamp(0, 255) as u8))

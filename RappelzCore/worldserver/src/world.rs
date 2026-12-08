@@ -680,6 +680,7 @@ impl World {
         if now.saturating_sub(self.last_regen) >= REGEN_INTERVAL {
             self.last_regen = now;
             self.tick_regen(now);
+            self.regen_summons(now);
         }
         self.update_visibility();
         self.tick_party_positions(now);
@@ -1468,6 +1469,69 @@ mod tests {
         world.cast_cooldowns.clear();
         assert_eq!(world.begin_spell(1, guid, monster, q, crate::spells::Action::Effect, vec![]), Err("Cible invalide ou hors de portée."));
         assert_eq!(world.players[&1].mp, mp - 5, "aucun coût sur un refus");
+    }
+
+    #[test]
+    fn creature_casts_with_its_own_mp_cooldown_and_rewards_its_master() {
+        use rz_rappelz::spells::SpellKind;
+        let (mut world, mut receivers) = test_world();
+        let pet = rz_database::pets::Pet { card: 5, entry: 1801, level: 10, exp: 0, name: "Yéti".into(), slot: 0 };
+        let h = crate::summons::summon_handle(5);
+        assert!(world.summon(1, &pet, 150.0, 24.0));
+        let monster = test_monster(&mut world);
+        world.update_visibility();
+        let (events, mut rewards) = tokio::sync::mpsc::unbounded_channel();
+        world.players.get_mut(&1).unwrap().events = events;
+        let (guid, player_mp, mp) = (world.players[&1].guid, world.players[&1].mp, world.summons[&h].mp);
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        let q = spell_quote(SpellKind::Physical, 0);
+        let known = vec![(2001u32, 1u8, 1000u32, 77u32)];
+        world.begin_spell(h, h, monster, q, crate::spells::Action::Effect, known.clone()).unwrap();
+        assert_eq!(world.monsters[&monster].hp, 0);
+        assert_eq!((world.summons[&h].mp, world.players[&1].mp), (mp - 5, player_mp), "PM de la créature seulement");
+        assert!(matches!(rewards.try_recv().unwrap(), WorldEvent::Reward { summon: Some(5), .. }), "récompense au maître");
+        let packets: Vec<_> = std::iter::from_fn(|| receivers[0].try_recv().ok()).collect();
+        let fire = packets.iter().filter(|p| p.id == game::ScSkill::ID).map(|p| game::ScSkill::from_packet(p).unwrap()).collect::<Vec<_>>();
+        assert_eq!((fire.len(), fire[0].caster, fire[0].caster_mp), (1, h, mp - 5));
+        let list = packets.iter().find(|p| p.id == game::ScSkillList::ID).map(|p| game::ScSkillList::from_packet(p).unwrap()).unwrap();
+        assert_eq!((list.target, list.skills[0].skill_id, list.skills[0].total_cool_time), (h, 2001, 1000), "recharge sur la barre de la créature");
+        assert!(list.skills[0].remain_cool_time >= 990, "reste = total : l'horloge part du FIRE");
+        // Le FIRE arme l'horloge avec le reste déjà reçu ; un 403 après l'effacerait.
+        let at = |id| packets.iter().position(|p| p.id == id).unwrap();
+        assert!(at(game::ScSkillList::ID) < at(game::ScSkill::ID), "403 avant le FIRE");
+        // Refus : CASTING en erreur avec la créature pour lanceur, au maître seul.
+        let req = game::CsSkill { skill_id: 2001, skill_level: 1, caster: h, target: monster, x: 0.0, y: 0.0, z: 0.0, layer: 0 };
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        world.cast_refused(1, &req, crate::spells::casting_error::COOL_TIME);
+        let refused = std::iter::from_fn(|| receivers[0].try_recv().ok()).find(|p| p.id == game::ScSkill::ID).map(|p| game::ScSkill::from_packet(&p).unwrap()).unwrap();
+        assert_eq!((refused.caster, refused.skill_type, &refused.payload[4..6]), (h, game::skill_type::CASTING, &22u16.to_le_bytes()[..]));
+        assert!(receivers[1].try_recv().is_err(), "rien pour l'observateur");
+        // Codes à texte client : recharge 22, PM 21 ; les autres refus restent muets (code 6 + message).
+        assert_eq!(crate::spells::casting_code(crate::spells::COOL_TIME_TEXT), Some(22));
+        assert_eq!(crate::spells::casting_code(crate::spells::NOT_ENOUGH_MP_TEXT), Some(21));
+        assert_eq!(crate::spells::casting_code("La créature est morte."), None);
+        // Recharges séparées : la créature attend, son maître non.
+        world.monsters.get_mut(&monster).unwrap().hp = 10;
+        world.monsters.get_mut(&monster).unwrap().dead_since = None;
+        assert_eq!(world.begin_spell(h, h, monster, q, crate::spells::Action::Effect, known), Err("Compétence en recharge."));
+        assert!(world.begin_spell(1, guid, monster, q, crate::spells::Action::Effect, vec![]).is_ok());
+        // Incantation : la créature ne suit plus son maître ; une attaque l'annule.
+        world.cast_cooldowns.clear();
+        world.monsters.get_mut(&monster).unwrap().hp = 10;
+        world.monsters.get_mut(&monster).unwrap().dead_since = None;
+        world.begin_spell(h, h, monster, spell_quote(SpellKind::Magical, 200), crate::spells::Action::Effect, vec![]).unwrap();
+        let before = world.summons[&h].motion.position(world.now());
+        world.players.get_mut(&1).unwrap().motion = Motion::at(400.0, 0.0);
+        let now = world.now();
+        world.tick_summons(now);
+        assert_eq!(world.summons[&h].motion.position(now + 500), before, "pas de suivi pendant l'incantation");
+        assert!(world.summon_attack(1, h, monster));
+        world.tick_spells();
+        assert!(!world.spells.contains_key(&h), "annulée par l'attaque");
+        // Montée ou morte : plus de lancement.
+        world.summons.get_mut(&h).unwrap().attack_target = None;
+        world.summons.get_mut(&h).unwrap().hp = 0;
+        assert_eq!(world.begin_spell(h, h, monster, q, crate::spells::Action::Effect, vec![]), Err("La créature est morte."));
     }
 
     #[test]
