@@ -28,6 +28,8 @@ pub struct InGame {
     pub rename_ticket: Option<(u32, u32)>,
     /// JP, niveaux de stade et compétences de chaque créature, par carte (creature_skills.rs).
     pub creature_progress: std::collections::HashMap<u32, rz_database::pets::PetProgress>,
+    /// Raccourcis et touches enregistrés par le client (client_settings.rs).
+    pub client_settings: crate::client_settings::ClientSettings,
 }
 
 pub struct Session {
@@ -149,6 +151,7 @@ impl Session {
             id::TS_CS_CREATE_CHARACTER => self.create_character(msg::CsCreateCharacter::from_packet(&p)?.info).await?,
             id::TS_CS_DELETE_CHARACTER => self.delete_character(msg::CsDeleteCharacter::from_packet(&p)?).await?,
             id::TS_CS_LOGIN => self.login(msg::CsLogin::from_packet(&p)?.name).await?,
+            id::TS_CS_SET_PROPERTY => self.set_client_setting(msg::CsSetProperty::from_packet(&p)?).await?,
             id::TS_CS_MOVE_REQUEST => self.handle_move(msg::CsMoveRequest::from_packet(&p)?),
             id::TS_CS_CHAT_REQUEST => self.handle_chat(msg::CsChatRequest::from_packet(&p)?).await?,
             id::TS_CS_RETURN_LOBBY | id::TS_CS_REQUEST_RETURN_LOBBY => {
@@ -386,6 +389,7 @@ impl Session {
         let s = &ctx.settings;
         let layer = c.extra_i64("layer", 0) as u8;
         let items = self.load_items(c.guid).await?;
+        let client_settings = crate::client_settings::ClientSettings::from_rows(rz_database::account_data::load(&ctx.chars, c.guid).await?);
         let quests = crate::quests::QuestLog {
             active: rz_database::quests::active(&ctx.chars, c.guid).await?,
             rewarded: rz_database::quests::rewarded(&ctx.chars, c.guid).await?.into_iter().collect(),
@@ -482,11 +486,13 @@ impl Session {
         if !s.motd.is_empty() {
             ctx.world.lock().unwrap().notify(handle, &s.motd);
         }
-        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new(), rename_ticket: None, creature_progress: Default::default() });
+        self.in_game = Some(InGame { handle, character: c, items, quests, pets: Vec::new(), rename_ticket: None, creature_progress: Default::default(), client_settings });
         self.events_rx = Some(events_rx);
         self.send_initial_state();
         self.sync_pets().await?;
         self.send_formation();
+        // En dernier : le client y retrouve objets, compétences et cartes de créature.
+        self.send_client_settings();
         Ok(())
     }
 

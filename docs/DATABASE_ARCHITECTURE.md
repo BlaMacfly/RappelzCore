@@ -44,6 +44,7 @@ The Rappelz client does **not** perform a WoW SRP challenge/proof exchange. `rz-
 | Character race, base class, sex, level, XP, rupees, HP/MP, position | `characters`; MP uses `power1`, sex uses the local gender conversion. |
 | Exact job, job level, JP, layer, appearance/model fields | `character_settings`, `source = 'rappelz'`, a `key=value;...` serialization. |
 | Learned skill base levels | Existing Rappelz settings keys `learned_skill_<positive-id>`, canonical IDs and levels 1–50, bounded to 512 entries. |
+| Client settings sent by TS_CS_SET_PROPERTY (quick slots, key maps, format version) | `character_account_data`, as AzerothCore stores what the WoW client uploads: `client_info` → type 1, `current_key` → 3, `saved_key` → 5, `quick_slot` → 6. `data` keeps the client's bytes, `time` is the write time ([settings_protocol.md](re/settings_protocol.md)). |
 | Items and ownership | `item_instance` joined through `character_inventory`. |
 | Equipment versus bag | Local convention: `bag = 0`, slots 0–27 are Rappelz worn slots; slots 28 and above are bag positions. This is not WoW inventory behavior. |
 | Monsters and NPCs | `creature_template`; NPC entries are `1_000_000 + NpcResource id` to avoid overlapping Rappelz IDs. Placements use `creature`, currently map 0. |

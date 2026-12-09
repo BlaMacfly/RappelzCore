@@ -63,11 +63,15 @@ impl Session {
         self.in_game.as_ref().and_then(|g| g.creature_progress.get(&card).cloned()).unwrap_or_default()
     }
 
-    /// `socket[4]` d'une carte de créature : `[0, stade 1, stade 2, stade 3]`.
+    /// `socket[4]` d'une carte de créature : `[identifiant, stade 1, stade 2, stade 3]`.
+    ///
+    /// `socket[0]` doit être stable et propre à la carte : un raccourci de compétence de créature le
+    /// garde et le client y retrouve la carte à la connexion suivante (FUN_006e5640, seul lecteur ;
+    /// `docs/re/settings_protocol.md`). C'est le guid de la carte, aussi `character_pet.id`.
     pub(crate) fn card_sockets(&self, it: &InvItem) -> [i32; 4] {
         let Some(pet) = self.pet_of(it.handle()) else { return [0; 4] };
         let l = stage_levels(&self.ctx.data.creatures, pet, &self.creature_progress(pet.card));
-        [0, i32::from(l[0]), i32::from(l[1]), i32::from(l[2])]
+        [pet.card as i32, i32::from(l[0]), i32::from(l[1]), i32::from(l[2])]
     }
 
     /// Progression lue en base (connexion, carte reçue) ; à appeler avant `send_pet`.

@@ -42,6 +42,7 @@ pub mod id {
     pub const TS_CS_MOVE_REQUEST: u16 = 63;
     pub const TS_SC_LOGIN_RESULT: u16 = 64;
     pub const TS_SC_PROPERTY: u16 = 507;
+    pub const TS_CS_SET_PROPERTY: u16 = 508;
     pub const TS_CS_TARGETING: u16 = 511;
     pub const TS_SC_STAT_INFO: u16 = 1000;
     pub const TS_CS_REGION_UPDATE: u16 = 67;
@@ -1025,11 +1026,14 @@ impl Message for ScChatLocal {
 }
 
 /// TS_SC_PROPERTY (507) : `handle`, `u8 is_number`, `name[16]`, `i64 value`, chaîne sinon.
+///
+/// La chaîne reste en octets (terminée par NUL à l'envoi) : les réglages du client
+/// (`docs/re/settings_protocol.md`) lui sont renvoyés tels qu'il les a écrits.
 pub struct ScProperty {
     pub handle: u32,
     pub name: String,
     pub value: i64,
-    pub text: Option<String>,
+    pub text: Option<Vec<u8>>,
 }
 
 impl Message for ScProperty {
@@ -1037,7 +1041,7 @@ impl Message for ScProperty {
     fn write(&self, w: &mut Writer) {
         w.u32(self.handle).bool(self.text.is_none()).fixed_str(&self.name, 16).i64(self.value);
         if let Some(t) = &self.text {
-            w.bytes(&crate::packet::encode_str(t)).u8(0);
+            w.bytes(t).u8(0);
         }
     }
     fn read(r: &mut Reader) -> Result<Self> {
@@ -1045,9 +1049,34 @@ impl Message for ScProperty {
         let is_number = r.bool()?;
         let name = r.fixed_str(16)?;
         let value = r.i64()?;
-        let text = (!is_number).then(|| crate::packet::decode_str(r.rest()));
+        let text = (!is_number).then(|| until_nul(r.rest()).to_vec());
         Ok(Self { handle, name, value, text })
     }
+}
+
+/// TS_CS_SET_PROPERTY (508) : `name[16]` puis la valeur terminée par NUL ; taille 0x17 + longueur + 1
+/// (FUN_006c4c90 [O]). Le client n'envoie que `client_info`, `quick_slot`, `current_key` et
+/// `saved_key`. La valeur reste en octets : le serveur la garde et la renvoie à l'identique.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsSetProperty {
+    pub name: String,
+    pub value: Vec<u8>,
+}
+
+impl Message for CsSetProperty {
+    const ID: u16 = id::TS_CS_SET_PROPERTY;
+    fn write(&self, w: &mut Writer) {
+        w.fixed_str(&self.name, 16).bytes(until_nul(&self.value)).u8(0);
+    }
+    fn read(r: &mut Reader) -> Result<Self> {
+        let name = r.fixed_str(16)?;
+        Ok(Self { name, value: until_nul(r.rest()).to_vec() })
+    }
+}
+
+/// Octets avant le premier NUL (chaîne C), ou tout le bloc s'il n'y en a pas.
+fn until_nul(b: &[u8]) -> &[u8] {
+    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
 
 /// TS_SC_STAT_INFO (1000), 110 octets : `handle`, 98 octets de statistiques, `u8 type`
@@ -1243,6 +1272,9 @@ mod tests {
         assert_eq!(size_of(&ScStatInfo { handle: 0, stats: [0; 98], info_type: 0 }), 110);
         assert_eq!(size_of(&ScLeave { handle: 0 }), 11);
         assert_eq!(size_of(&ScProperty { handle: 0, name: "lv".into(), value: 1, text: None }), 36);
+        // Chaîne : 36 + octets + NUL. TS_CS_SET_PROPERTY : 0x17 + longueur + 1 (FUN_006c4c90).
+        assert_eq!(size_of(&ScProperty { handle: 0, name: "quick_slot".into(), value: 0, text: Some(b"QS2=".to_vec()) }), 41);
+        assert_eq!(size_of(&CsSetProperty { name: "quick_slot".into(), value: b"CLIENTVER=2|".to_vec() }), 0x17 + 12 + 1);
         let list = AcServerList { last_login_server_idx: 0, servers: vec![ServerInfo { index: 1, name: "x".into(), is_adult: false, screenshot_url: String::new(), ip: "127.0.0.1".into(), port: 4514, user_ratio: 0 }] };
         assert_eq!(size_of(&list), 11 + 302);
         let chars = ScCharacterList { current_server_time: 0, last_login_index: 0, characters: vec![LobbyCharacterInfo::default()] };
@@ -1253,6 +1285,22 @@ mod tests {
         assert_eq!(size_of(&base(EnterKind::Monster { creature: CreatureInfo::default(), is_tamed: false, monster_id: 1 })), 73);
         let mv = CsMoveRequest { handle: 1, x: 0.0, y: 0.0, cur_time: 0, speed_sync: false, points: vec![MovePoint { x: 1.0, y: 2.0 }] };
         assert_eq!(size_of(&mv), 26 + 8);
+    }
+
+    #[test]
+    fn client_settings_keep_their_bytes() {
+        // Octets hors ASCII et sans équivalent sûr dans tous les codepages : rien n'est réencodé.
+        let raw = vec![b'K', b'M', b'T', b'=', 0x81, 0xe9, b'|'];
+        let set = CsSetProperty::from_packet(&CsSetProperty { name: "current_key".into(), value: raw.clone() }.to_packet()).unwrap();
+        assert_eq!((set.name.as_str(), &set.value), ("current_key", &raw));
+        let back = ScProperty::from_packet(&ScProperty { handle: 7, name: "current_key".into(), value: 0, text: Some(raw.clone()) }.to_packet()).unwrap();
+        assert_eq!((back.handle, back.text), (7, Some(raw)));
+        // Une valeur coupée au premier NUL, comme le client qui copie une chaîne C.
+        let mut body = b"quick_slot".to_vec();
+        body.resize(16, 0);
+        body.extend_from_slice(b"QS2=0,2,0|\0junk");
+        let cut = CsSetProperty::from_packet(&crate::packet::RawPacket { id: id::TS_CS_SET_PROPERTY, body }).unwrap();
+        assert_eq!(cut.value, b"QS2=0,2,0|");
     }
 
     #[test]

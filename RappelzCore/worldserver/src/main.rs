@@ -4,6 +4,7 @@
 //! Login/World/Character, chargement des DBC (`DataDir/dbc`) et des tables `rcore_world`,
 //! puis écoute des joueurs sur `WorldServerPort`, console `worldserver>` sur l'entrée standard.
 
+mod client_settings;
 mod commands;
 mod soap;
 mod shutdown;

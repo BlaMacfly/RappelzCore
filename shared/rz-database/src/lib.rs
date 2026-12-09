@@ -5,6 +5,7 @@
 //! (voir `sql/base/`) ; les données propres à Rappelz sans équivalent WoW vont dans
 //! les tables génériques prévues par AzerothCore (`character_settings`, etc.).
 
+pub mod account_data;
 pub mod auth;
 pub mod characters;
 pub mod groups;

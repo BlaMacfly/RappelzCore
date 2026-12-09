@@ -133,11 +133,42 @@ struct Cli {
     /// Répond à une invitation de guilde (INVITE) par `/gjoin id clé`, comme la boîte du client.
     #[arg(long)]
     guild_accept: bool,
+    /// Réglage du client « nom=valeur » envoyé après l'entrée en jeu (TS_CS_SET_PROPERTY 508), comme la
+    /// fenêtre des raccourcis ; `\xHH` insère un octet. Les réglages reçus à la connexion sont journalisés.
+    #[arg(long = "set-property")]
+    set_properties: Vec<String>,
     /// Commandes de chat envoyées --late-delay secondes après l'entrée en jeu.
     #[arg(long = "late-cmd")]
     late_cmds: Vec<String>,
     #[arg(long, default_value_t = 4)]
     late_delay: u64,
+}
+
+/// Valeur de `--set-property` : texte, `\xHH` pour un octet, `\\` pour la barre oblique inverse.
+fn unescape(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = s.as_bytes();
+    while let Some((&c, tail)) = rest.split_first() {
+        rest = tail;
+        if c != b'\\' {
+            out.push(c);
+        } else if rest.first() == Some(&b'\\') {
+            out.push(b'\\');
+            rest = &rest[1..];
+        } else {
+            let hex = rest.get(1..3).filter(|_| rest.first() == Some(&b'x')).context("--set-property : \\xHH attendu")?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex)?, 16)?);
+            rest = &rest[3..];
+        }
+    }
+    Ok(out)
+}
+
+/// Octets lisibles dans le journal : ASCII imprimable tel quel, le reste en `\xHH`, 160 octets au plus.
+fn escape(b: &[u8]) -> String {
+    let shown: String =
+        b.iter().take(160).map(|&c| if (0x20..0x7f).contains(&c) && c != b'\\' { (c as char).to_string() } else { format!("\\x{c:02x}") }).collect();
+    if b.len() > 160 { format!("{shown}…") } else { shown }
 }
 
 async fn expect(r: &mut PacketReader, wanted: u16) -> Result<rz_proto::RawPacket> {
@@ -311,6 +342,12 @@ async fn main() -> Result<()> {
         w.send(&msg::CsChatRequest { target: target.into(), request_id: 0, chat_type: 3, message: text.into() }).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    for sp in &cli.set_properties {
+        let (name, value) = sp.split_once('=').context("--set-property attend nom=valeur")?;
+        let value = unescape(value)?;
+        tracing::info!("[réglage] envoi {name} ({} octets) : {}", value.len(), escape(&value));
+        w.send(&msg::CsSetProperty { name: name.into(), value }).await?;
+    }
     if let Some(say) = &cli.say {
         w.send(&msg::CsChatRequest {
             target: String::new(),
@@ -340,6 +377,8 @@ async fn main() -> Result<()> {
     let mut used = false;
     // Invocations : handle de créature → handle de carte.
     let mut card_of = std::collections::HashMap::<u32, u32>::new();
+    // Déjà reçus quand arrivent les réglages : inventaire (207), compétences, fiche de créature (301).
+    let mut login_seen = (false, false, false);
     // Objets du sac par code (pour --rename).
     let mut bag_by_code = std::collections::HashMap::<i64, u32>::new();
     let mut rename_asked = false;
@@ -473,6 +512,7 @@ async fn main() -> Result<()> {
                 (_, _) => {}
             },
             gid::TS_SC_ADD_SUMMON_INFO => {
+                login_seen.2 = true;
                 let a = game::ScAddSummonInfo::from_packet(&p)?;
                 tracing::info!("[invocation] fiche : carte {} → créature {} « {} » niveau {}", a.card_handle, a.code, a.name, a.level);
                 card_of.insert(a.summon_handle, a.card_handle);
@@ -706,6 +746,17 @@ async fn main() -> Result<()> {
                 if pr.name == "storage_gold" {
                     tracing::info!("[entrepôt] rupees stockées : {}", pr.value);
                 }
+                if let Some(text) = &pr.text {
+                    tracing::info!(
+                        "[réglage] reçu {} ({} octets, après inventaire {}, compétences {}, créatures {}) : {}",
+                        pr.name,
+                        text.len(),
+                        login_seen.0,
+                        login_seen.1,
+                        login_seen.2,
+                        escape(text)
+                    );
+                }
             }
             id::TS_SC_MOVE => {
                 moves += 1;
@@ -744,9 +795,10 @@ async fn main() -> Result<()> {
             }
             id::TS_TIMESYNC => {}
             gid::TS_SC_INVENTORY => {
+                login_seen.0 = true;
                 for it in game::ScInventory::from_packet(&p)?.items {
                     if it.summon_code != 0 && it.socket != [0; 4] {
-                        tracing::info!("[inventaire] carte {} : niveaux de stade {:?}", it.handle, &it.socket[1..]);
+                        tracing::info!("[inventaire] carte {} : identifiant {}, niveaux de stade {:?}", it.handle, it.socket[0], &it.socket[1..]);
                     }
                     tracing::info!(
                         "[inventaire] objet {} (code {}, ×{}, position {}, créature {})",
@@ -813,6 +865,7 @@ async fn main() -> Result<()> {
                 }
             }
             gid::TS_SC_SKILL_LIST => {
+                login_seen.1 = true;
                 let l = game::ScSkillList::from_packet(&p)?;
                 if card_of.contains_key(&l.target) {
                     let list: Vec<(i32, u8)> = l.skills.iter().map(|s| (s.skill_id, s.current_skill_level)).collect();

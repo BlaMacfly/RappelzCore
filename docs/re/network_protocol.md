@@ -260,6 +260,7 @@ de `pending_time*10`).
 | TS_CS_TARGETING | 511 | 11 | +7 `u32 target` [D] | [O] |
 | TS_CS_RETURN_LOBBY / REQUEST_RETURN_LOBBY / LOGOUT | 23 / 25 / 27 | 7 | — | 0x6d56e3, 0x6d4e77, 0x6d694b [O] |
 | TS_CS_CHANGE_ALIAS | 31 | 26 | +7 `char name[19]` | 0x90771b [O] |
+| TS_CS_SET_PROPERTY | 508 (0x1fc) | 0x17 + n + 1 | +7 `char name[16]` ; +0x17 valeur terminée par NUL — `client_info`, `quick_slot`, `current_key`, `saved_key` seulement (`settings_protocol.md`) | FUN_006c4c90 [O] |
 | TS_CS_SECURITY_NO | 9005 | 30 | +7 `i32 mode` ; +0xb `char security_no[19]` [D] | [O] |
 | TS_CS_CHECK_ILLEGAL_USER | 57 (0x39) | 15 | +7 `"MRFS"` ; +0xb `u32 fnv1a32(SFrame.exe)` — toutes les 30 s | FUN_009ed8f0, FUN_009ef310 [O] |
 | TS_CS_GAME_GUARD_AUTH_ANSWER | 56 | 11 | nProtect (ignorable) | [O] |
@@ -281,7 +282,7 @@ de `pending_time*10`).
 | TS_SC_CHAT_RESULT | 24 | 17 | +7 u8 ; +8 u8 ; +9 i32 ; +0xd i32 | kind 0x5a [O] |
 | TS_SC_DISCONNECT_DESC | 28 | 8 | +7 `u8 code` → MessageBox « DISCONNECT ID=%d » et sortie | [O] |
 | **TS_SC_LOGIN_RESULT** | **64 (0x40)** | 97 | voir ci-dessous | kind 9, FUN_00a2f800 [O] |
-| TS_SC_PROPERTY | 507 | 36 (+chaîne) | +7 `u32 handle` ; +0xb `u8 is_number` ; +0xc `char name[16]` ; +0x1c `i64 value` ; +0x24 `char str[]` si !is_number | kind 0x36, FUN_00a29150 [O] |
+| TS_SC_PROPERTY | 507 | 36 (+chaîne) | +7 `u32 handle` ; +0xb `u8 is_number` ; +0xc `char name[16]` ; +0x1c `i64 value` ; +0x24 `char str[]` si !is_number (réglages du client : `settings_protocol.md`) | kind 0x36, FUN_00a29150 [O] |
 | TS_SC_STAT_INFO | 1000 | 110 | +7 `u32 handle` ; +0xb..+0x6d stats/attributs (98 o.) ; +0x6d `u8 type` [D] | kind 31 [O taille] |
 | TS_SC_GOLD/LEVEL/EXP_UPDATE | 1001/1002/1003 | — | LEVEL : +7,+0xb,+0xf u32 ; EXP : +7..+0x17 (5×u32) | kinds 32/33/34 [O] |
 | TS_SC_CHARACTER_LIST | 2004 (0x7d4) | 15 + 632·c | +7 `u32 current_server_time` ; +0xb `u16 last_login_index` ; +0xd `u16 count` ; +0xf `LOBBY_CHARACTER_INFO[count]` (max 8 lus pour log) | kind 5, FUN_00a2ef90 [O] |

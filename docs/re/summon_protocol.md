@@ -637,7 +637,8 @@ d'attaque de la créature.
     retrouve la fiche par le **handle de la carte** et recopie les int 1 à 3 du bloc `socket[4]` (entrée+0x28).
     Dans le paquet, pour l'objet i (base = 9 + i × 0x14b) : stade 1 à base+0x2c, stade 2 à +0x30, stade 3 à +0x34 ;
   - sans fiche (aucun 301 reçu avant), rien n'est écrit. Un 207 de la carte doit donc suivre le 301 ;
-  - le rôle de `socket[0]` d'une carte n'est pas établi [?].
+  - `socket[0]` d'une carte sert de clé aux raccourcis de compétence de créature : seul FUN_006e5640 le lit, pour
+    retrouver la carte (`settings_protocol.md` §3) [O]. RappelzCore y met le guid de la carte.
 - **Fenêtre d'apprentissage** SUICreatureSkillFundWnd (vtable 0xd39d6c) [O] :
   - fonctions : événements 0x769c30, SIMSG 0x769ac0, liste 0x76a100, ligne 0x76a900, apprentissage 0x76b0f0 ;
   - **onglets** (FUN_0076a100) : un par niveau de stade consécutif non nul et différent de −1 ;

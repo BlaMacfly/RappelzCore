@@ -1268,7 +1268,7 @@ mod tests {
         let item=InvItem {guid:99,entry:500,count:7,slot:28};
         let character=rz_database::characters::Character {guid:1,account:1,level:1,health:100,power1:50,..Default::default()};
         let session=Session {ctx,addr:"127.0.0.1:1".parse().unwrap(),tx,account:None,gm_level:0,events_rx:None,dialog_npc:None,skill_catalog:None,storage_npc:None,
-            in_game:Some(InGame {handle:1,character,items:vec![item],quests:Default::default(),pets:vec![],rename_ticket:None,creature_progress:Default::default()})};
+            in_game:Some(InGame {handle:1,character,items:vec![item],quests:Default::default(),pets:vec![],rename_ticket:None,creature_progress:Default::default(),client_settings:Default::default()})};
         (session,receivers.remove(0))
     }
 
