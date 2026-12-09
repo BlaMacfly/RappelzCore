@@ -8,17 +8,39 @@
 //! - dos de la carte : TS_CS_SUMMON_CARD_SKILL_LIST (452) → TS_SC_SKILL_LEVEL_LIST (451).
 //!
 //! Lancement par la créature (TS_CS_SKILL avec son handle, §19) : contrôles ici, déroulement dans
-//! `spells.rs` (dégâts physiques et magiques, malédictions sur les monstres).
-use crate::gameplay::InvItem;
+//! `spells.rs` (dégâts physiques et magiques, malédictions sur les monstres, création d'objets).
+//!
+//! Création d'objets (9001, §20) : le client n'en vérifie rien (FUN_006d1cc0). Sac du maître et
+//! objet consommé contrôlés à la demande puis au FIRE, où la session crée les objets.
+use crate::gameplay::{InvItem, BAG_CAPACITY};
 use crate::session::Session;
 use crate::spells::{Known, Refusal};
-use rz_rappelz::spells::{SpellKind, SpellQuote};
+use rz_rappelz::spells::{Creation, SpellKind, SpellQuote};
 use crate::summons::summon_handle;
 use anyhow::Result;
+use rz_database::characters::BAG_SLOT_BASE;
 use rz_database::pets::{self, Pet, PetProgress};
 use rz_proto::msg_game as game;
 use rz_rappelz::creatures::CreatureBook;
 use rz_rappelz::skills::{CreatureStage, LearnStatus};
+
+/// Refus d'une création sur ce sac : objets inconnus, objet consommé manquant, place insuffisante
+/// (un emplacement libre par objet créé, comme `give_item`).
+pub(crate) fn creation_refusal(items: &[InvItem], known: impl Fn(u32) -> bool, c: &Creation) -> Option<&'static str> {
+    let (cost, need) = c.cost;
+    if !c.items().all(|(item, _)| known(item)) || (need > 0 && !known(cost)) {
+        return Some("Objet de création inconnu.");
+    }
+    let owned: u64 = items.iter().filter(|i| i.in_bag() && i.entry == cost).map(|i| u64::from(i.count)).sum();
+    if need > 0 && owned < u64::from(need) {
+        return Some("Objet requis manquant.");
+    }
+    let free = (BAG_SLOT_BASE..BAG_SLOT_BASE.saturating_add(BAG_CAPACITY)).filter(|s| !items.iter().any(|i| i.slot == *s)).count();
+    if free < c.items().count() {
+        return Some("Le sac est plein.");
+    }
+    None
+}
 
 /// Niveaux atteints aux stades 1..3 (0 = stade non atteint). Stade courant : niveau actuel ; stade
 /// quitté : niveau enregistré à l'évolution, sinon seuil d'évolution de la forme (50 / 100) [D].
@@ -185,9 +207,16 @@ impl Session {
         if req.skill_level == 0 || req.skill_level > level {
             return Err("Compétence non apprise par la créature.".into());
         }
-        // Cibles monstres seulement : soins, bénédictions et bascules visent des joueurs ou la créature.
-        if !matches!(q.kind, SpellKind::Physical | SpellKind::Magical | SpellKind::Curse) {
+        // Cibles monstres, ou la créature elle-même pour une création : soins, bénédictions et
+        // bascules visent des joueurs ou la créature.
+        if !matches!(q.kind, SpellKind::Physical | SpellKind::Magical | SpellKind::Curse | SpellKind::CreateItem) {
             return Err("Compétence de créature pas encore prise en charge.".into());
+        }
+        if let Some(c) = &q.creation {
+            let data = &self.ctx.data;
+            if let Some(why) = creation_refusal(&g.items, |id| data.items.contains_key(&id), c) {
+                return Err(why.into());
+            }
         }
         let action = self.effect_action(&q)?;
         let known = self.creature_known_spells(pet.card);
@@ -197,7 +226,40 @@ impl Session {
             Some(s) if s.ridden.is_some() => return Err("Impossible : la créature est montée.".into()),
             Some(_) => {}
         }
+        // Sac figé pendant un échange (`gameplay.rs`).
+        if q.creation.is_some() && w.trade_busy(g.handle) {
+            return Err("Action impossible pendant un échange.".into());
+        }
         Ok(w.begin_spell(req.caster, req.caster, req.target, q, action, known)?)
+    }
+
+    /// FIRE d'une création (événement `Created`) : l'objet consommé puis les objets créés, en base
+    /// d'abord (`consume_item`, `give_item`). Le sac a pu changer pendant l'incantation : tout est
+    /// revérifié, et rien n'est créé si le contrôle échoue (PM et recharge restent dépensés) [D].
+    pub(crate) async fn create_items(&mut self, skill: u32, c: Creation) -> Result<()> {
+        let ctx = self.ctx.clone();
+        let Some(g) = &self.in_game else { return Ok(()) };
+        let handle = g.handle;
+        let refusal = if ctx.world.lock().unwrap().trade_busy(handle) {
+            Some("Action impossible pendant un échange.")
+        } else {
+            creation_refusal(&g.items, |id| ctx.data.items.contains_key(&id), &c)
+        };
+        if let Some(why) = refusal {
+            tracing::info!("création {skill} refusée au FIRE : {why}");
+            ctx.world.lock().unwrap().notify(handle, &format!("Création impossible : {why}"));
+            return Ok(());
+        }
+        if c.cost.1 > 0 {
+            self.consume_item(c.cost.0, c.cost.1).await?;
+        }
+        // Les objets créés arrivent par 207, comme tout objet reçu ; aucun texte n'est établi.
+        for (item, count) in c.items() {
+            if !self.give_item(item, count).await? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Carte renvoyée (207) pour que le client relise ses niveaux de stade (après un 301 ou un niveau).
@@ -238,5 +300,28 @@ mod tests {
         assert_eq!(stage_levels(&b, &pet(2902, 55), &p), [55, 55, 0]);
         let s = stages(&b, &pet(2902, 70), &p);
         assert_eq!(s, vec![CreatureStage { tree: 2901, level: 58 }, CreatureStage { tree: 2902, level: 70 }]);
+    }
+
+    #[test]
+    fn creation_needs_known_items_the_cost_in_the_bag_and_free_slots() {
+        let c = Creation { products: [(691_201, 1), (0, 0), (0, 0)], cost: (800_102, 2) };
+        let known = |id: u32| id != 5;
+        let item = |entry, slot: u8| InvItem { guid: u32::from(slot) + 1, entry, count: 1, slot };
+        // Deux flacons en deux piles du sac : accepté.
+        let two = vec![item(800_102, BAG_SLOT_BASE), item(800_102, BAG_SLOT_BASE + 1)];
+        assert_eq!(creation_refusal(&two, known, &c), None);
+        // L'autre flacon est porté ou à l'entrepôt : il ne compte pas.
+        let worn = vec![item(800_102, BAG_SLOT_BASE), item(800_102, 0)];
+        assert_eq!(creation_refusal(&worn, known, &c), Some("Objet requis manquant."));
+        let stored = vec![item(800_102, BAG_SLOT_BASE), item(800_102, crate::gameplay::STORAGE_SLOT_BASE)];
+        assert_eq!(creation_refusal(&stored, known, &c), Some("Objet requis manquant."));
+        // Sac plein : refusé même avec le coût présent.
+        let full: Vec<InvItem> = (0..BAG_CAPACITY).map(|k| item(800_102, BAG_SLOT_BASE + k)).collect();
+        assert_eq!(creation_refusal(&full, known, &c), Some("Le sac est plein."));
+        // Objet créé ou consommé inconnu ; sans coût, un sac vide suffit.
+        let unknown = Creation { products: [(5, 1), (0, 0), (0, 0)], cost: (0, 0) };
+        assert_eq!(creation_refusal(&[], known, &unknown), Some("Objet de création inconnu."));
+        assert_eq!(creation_refusal(&[], known, &Creation { cost: (5, 1), ..c }), Some("Objet de création inconnu."));
+        assert_eq!(creation_refusal(&[], known, &Creation { cost: (0, 0), ..c }), None);
     }
 }

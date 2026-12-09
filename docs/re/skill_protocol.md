@@ -461,7 +461,7 @@ Notation : vN = fx.vN, L = slv ; « +ep: » = supplément par point d'améliorat
 | 314 (2) | consomme l'objet v1, quantité v2..v20 par niveau |
 | 701 (177), 702 (4) | bascule / aura : `v1+L·v2` PM toutes les 5 s (+ep v3) |
 | 900 (2), 903 (1), 904 (1) | menace `v1+L·v2` (903 en %), réussite `v6+L·v7` % ; 903 rayon v3 ; 904 taux réduit de `v1+v2` %, durée `v16+L·v17` s |
-| 9001 (73) | crée l'objet `v1+L·v2` en quantité `v3+L·v4` |
+| 9001 (73) | crée l'objet `v1+L·v2` en quantité `v3+L·v4`, puis (v5..v8) et (v9..v12) ; les tables ne concordent qu'avec L = niveau − 1 (`summon_protocol.md` §20) |
 | 30601 (3) | réussite `v1+L·v2` %, nombre d'états retirés `v4+L·v5` |
 | 30701 (2) | coût en rupy v1 ; multiplicateurs v5 / v8 / v11 à v3 / v6 / v9 % |
 

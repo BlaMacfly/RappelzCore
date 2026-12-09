@@ -1,7 +1,7 @@
 //! Compétences actives dont le client donne la formule (docs/re/skill_protocol.md §8) : dégâts à
 //! cible unique (30001, 231), à coups multiples (30009, 30016, 232), de zone (30011, 261) et de
-//! zone à coups multiples (30012, 263), soins 501, états 301. Tout ce qui demande une règle non
-//! établie (coût particulier, bascule, compétence liée…) est refusé.
+//! zone à coups multiples (30012, 263), soins 501, états 301, création d'objets 9001. Tout ce qui
+//! demande une règle non établie (coût particulier, bascule, compétence liée…) est refusé.
 //!
 //! Les formules sont celles des info-bulles : des valeurs **avant** défense et résistance.
 
@@ -93,6 +93,29 @@ pub enum SpellKind {
     /// 603 (4003 / 4004) : apprivoisement d'un monstre (docs/re/taming_protocol.md). Bonus de
     /// chance v1+L·v2 [D].
     Taming,
+    /// 9001 : la créature crée des objets dans le sac de son maître (docs/re/summon_protocol.md §20).
+    CreateItem,
+}
+
+/// Objets créés par une compétence 9001 et objet consommé, pour un niveau (summon_protocol.md §20).
+///
+/// L'info-bulle évalue trois couples (objet `v1+v2·slv`, quantité `v3+v4·slv`), (v5..v8), (v9..v12),
+/// chacun affiché seulement si l'objet existe et que la quantité est non nulle [O]. Les tables ne
+/// tombent juste qu'avec slv = niveau − 1 : 45901 crée 691101 « Potion de Panthère » au niveau 1 et
+/// 691134 « … Niv. 2 » au niveau 2 (avec slv = niveau : « Potion de Cube », une autre créature) [D].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Creation {
+    /// (objet, quantité) ; quantité 0 = couple absent.
+    pub products: [(u32, u32); 3],
+    /// Objet consommé dans le sac du maître et quantité ; (0, 0) = aucun.
+    pub cost: (u32, u32),
+}
+
+impl Creation {
+    /// Couples présents.
+    pub fn items(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.products.iter().copied().filter(|p| p.1 > 0)
+    }
 }
 
 /// État posé, évalué pour un niveau de compétence (§7).
@@ -122,7 +145,8 @@ fn stage_plays(kind: SpellKind, stage: u16) -> bool {
         SpellKind::Curse | SpellKind::Bless => matches!(stage, 401 | 501),
         SpellKind::Heal => stage == 401,
         // L'impact RESULT d'une bascule est purement visuel ; FIRE suffit à libérer le client.
-        SpellKind::Toggle | SpellKind::Summon | SpellKind::Unsummon | SpellKind::Taming => true,
+        // Création : FIRE sans impact, seul le mouvement de fin est joué (skill_protocol.md §2.1) [O].
+        SpellKind::Toggle | SpellKind::Summon | SpellKind::Unsummon | SpellKind::Taming | SpellKind::CreateItem => true,
     }
 }
 
@@ -165,6 +189,8 @@ struct SpellDef {
     group: u32,
     /// −1 = portée d'attaque.
     range: i32,
+    /// `cost_item`, `cost_item_count`, `cost_item_count_per_skl` (création seulement).
+    cost_item: (i32, i32, i32),
 }
 
 /// Compétence évaluée pour un niveau. Durées en centièmes de seconde.
@@ -195,6 +221,8 @@ pub struct SpellQuote {
     pub toggle: Option<ToggleQuote>,
     /// Type d'animation du client, qui commande la forme de FIRE.
     pub stage: u16,
+    /// Création d'objets (9001).
+    pub creation: Option<Creation>,
 }
 
 impl SpellQuote {
@@ -218,11 +246,16 @@ impl SpellQuote {
     }
 }
 
-fn centiseconds((base, per): (f32, f32), level: u8) -> Option<u32> {
+/// Durées admises, en centièmes : une heure pour l'incantation et les états, un jour pour la
+/// recharge (créations 9001 : 64 800 − 21 600·L secondes, 12 h au niveau 1).
+const MAX_CENTISECONDS: f64 = 360_000.0;
+const MAX_COOLDOWN_CENTISECONDS: f64 = 8_640_000.0;
+
+fn centiseconds((base, per): (f32, f32), level: u8, max: f64) -> Option<u32> {
     // Les colonnes dec2 ont une précision au centième : l'arrondir avant de multiplier.
     let cs = |v: f32| (f64::from(v) * 100.0).round();
     let total = cs(base) + cs(per) * f64::from(level);
-    (0.0..=360_000.0).contains(&total.max(0.0)).then(|| total.max(0.0) as u32)
+    (0.0..=max).contains(&total.max(0.0)).then(|| total.max(0.0) as u32)
 }
 
 /// Colonnes qui doivent être nulles : coût, condition ou comportement non pris en charge.
@@ -231,6 +264,32 @@ const MUST_BE_ZERO: &[&str] = &[
     "cost_havoc", "cost_havoc_per_skl", "cost_energy", "cost_energy_per_skl", "cost_exp", "cost_jp", "cost_item",
     "cost_item_count", "need_state_id", "need_havoc", "is_toggle", "is_corpse", "skill_enchant_link_id",
 ];
+
+/// `cost_item` 100001 « Flèches Equipées » et 100002 « Potion Equipée » : objets du groupe 98 dont
+/// l'info-bulle dit « Type de paramètre utilisé à l'interne seulement. Création Interdite. ». Ce que
+/// le serveur d'origine consomme alors n'est pas établi (flacon du niveau ?) : compétences refusées.
+const INTERNAL_COST_ITEMS: [i32; 2] = [100_001, 100_002];
+
+/// Objets d'une création (9001) au niveau `level`, comme l'info-bulle : objet entier et positif,
+/// quantité tronquée (`int`) non nulle, sinon couple absent. Aucun couple : refusée.
+fn creation(d: &SpellDef, level: u8) -> Option<Creation> {
+    let step = f64::from(level) - 1.0;
+    let v = d.vars.map(f64::from);
+    let mut c = Creation::default();
+    for (k, slot) in c.products.iter_mut().enumerate() {
+        let item = v[4 * k] + v[4 * k + 1] * step;
+        let count = (v[4 * k + 2] + v[4 * k + 3] * step).trunc();
+        if item.fract() == 0.0 && (1.0..=f64::from(i32::MAX)).contains(&item) && (1.0..=10_000.0).contains(&count) {
+            *slot = (item as u32, count as u32);
+        }
+    }
+    let (item, count, per) = d.cost_item;
+    if item != 0 {
+        let count = i64::from(count) + i64::from(per) * i64::from(level);
+        c.cost = (u32::try_from(item).ok()?, u32::try_from(count).ok().filter(|n| (1..=10_000).contains(n))?);
+    }
+    c.products.iter().any(|p| p.1 > 0).then_some(c)
+}
 
 /// État de `state_id`, dont tous les effets doivent être connus et de même nature (bonus ou
 /// malus) que la compétence.
@@ -297,6 +356,8 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         (SUMMON, 601) => SpellKind::Summon,
         (UNSUMMON, 602) => SpellKind::Unsummon,
         (_, 603) => SpellKind::Taming,
+        // Couples au-delà de v12 : aucune lecture dans le client.
+        (_, 9001) if vars[12..].iter().all(|v| *v == 0.0) && r.int("state_id") == 0 => SpellKind::CreateItem,
         (_, effect) => {
             let kind;
             (kind, area, hits) = shape(effect, &vars)?;
@@ -312,11 +373,15 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
     }
     let mut self_only = false;
     if !matches!(kind, SpellKind::Summon | SpellKind::Unsummon) {
-        let harmful = !matches!(kind, SpellKind::Heal | SpellKind::Bless | SpellKind::Toggle);
+        let harmful = !matches!(kind, SpellKind::Heal | SpellKind::Bless | SpellKind::Toggle | SpellKind::CreateItem);
         // Sans cible à choisir (§5.3) : la demande vise le lanceur.
         self_only = !harmful && r.int("is_need_target") == 0;
         let toggle = kind == SpellKind::Toggle;
-        let supported = MUST_BE_ZERO.iter().all(|c| (toggle && *c == "is_toggle") || (r.float(c) == 0.0 && r.int(c) == 0))
+        let creation = kind == SpellKind::CreateItem;
+        // Une création peut consommer un objet du sac (`cost_item`, `cost_item_count`).
+        let free = |c: &str| (toggle && c == "is_toggle") || (creation && c.starts_with("cost_item"));
+        let supported = MUST_BE_ZERO.iter().all(|c| free(c) || (r.float(c) == 0.0 && r.int(c) == 0))
+            && !(creation && (INTERNAL_COST_ITEMS.contains(&r.int("cost_item")) || !self_only))
             && (!toggle || self_only)
             && (r.int("target") == 1 || (area.is_some() && r.int("target") == 2))
             && (self_only || r.int("is_need_target") == 1)
@@ -341,6 +406,11 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         cooldown: (r.float("delay_cooltime"), r.float("delay_cooltime_per_skl")),
         group: r.int("cool_time_group_id").max(0) as u32,
         range: r.int("cast_range"),
+        cost_item: if kind == SpellKind::CreateItem {
+            (r.int("cost_item"), r.int("cost_item_count"), r.int("cost_item_count_per_skl"))
+        } else {
+            (0, 0, 0)
+        },
     };
     for (_, field, value) in OVERRIDES.iter().filter(|o| o.0 == id) {
         match field {
@@ -400,7 +470,7 @@ impl SpellBook {
                 let value = s.level.0 + (s.level.1 * f32::from(level) + 1e-4).trunc();
                 let duration = match d.kind {
                     SpellKind::Toggle => PERMANENT,
-                    _ => centiseconds(s.second, level).filter(|d| *d > 0)?,
+                    _ => centiseconds(s.second, level, MAX_CENTISECONDS).filter(|d| *d > 0)?,
                 };
                 let chance = s.chance.0 + s.chance.1 * f32::from(level);
                 // Niveau 0 = retrait côté client : un tel état ne peut pas être posé.
@@ -410,14 +480,19 @@ impl SpellBook {
         };
         let toggle = (d.kind == SpellKind::Toggle)
             .then(|| ToggleQuote { upkeep: (v[0] + l * v[1]).clamp(0.0, 1e6) as i32, group: d.toggle_group });
+        let creation = match d.kind {
+            SpellKind::CreateItem => Some(creation(d, level)?),
+            _ => None,
+        };
         Some(SpellQuote {
             toggle,
+            creation,
             id,
             level,
             kind: d.kind,
             mp: d.mp.0.saturating_add(d.mp.1.saturating_mul(i32::from(level))).max(0),
-            cast: centiseconds(d.cast, level)?,
-            cooldown: centiseconds(d.cooldown, level)?,
+            cast: centiseconds(d.cast, level, MAX_CENTISECONDS)?,
+            cooldown: centiseconds(d.cooldown, level, MAX_COOLDOWN_CENTISECONDS)?,
             group: if d.group != 0 { d.group } else { 0x8000_0000 | id },
             range: (d.range >= 0).then(|| d.range as f32 * RANGE_UNIT),
             ratio,
@@ -497,5 +572,55 @@ mod tests {
         assert_eq!((q.kind, q.cast, q.mp, q.cooldown, q.range, q.self_only), (SpellKind::Taming, 500, 120, 100, Some(240.0), false));
         assert!((q.ratio - 0.12).abs() < 1e-6);
         assert_eq!(book.quote(4004, 1).map(|q| (q.kind, q.cast, q.mp)), Some((SpellKind::Taming, 150, 0)));
+        // 45801 Création : Croc de Panthère : 5 s, 1 000 PM, recharge 64 800 − 21 600·L s, sur la créature.
+        let q = book.quote(45801, 1).unwrap();
+        assert_eq!((q.kind, q.cast, q.mp, q.cooldown, q.self_only), (SpellKind::CreateItem, 500, 1000, 4_320_000, true));
+        assert_eq!(q.creation, Some(Creation { products: [(691201, 1), (0, 0), (0, 0)], cost: (0, 0) }));
+        assert_eq!(book.quote(45801, 2).map(|q| q.cooldown), Some(2_160_000));
+        // 48160 : vrai objet consommé (800102 « Flacon Vide Niv. 1 »), objet 691134 + 33·(L − 1).
+        let c = |level| book.quote(48160, level).and_then(|q| q.creation).map(|c| (c.products[0], c.cost));
+        assert_eq!((c(1), c(2)), (Some(((691134, 1), (800102, 1))), Some(((691167, 1), (800102, 1)))));
+        // Potions à « Potion Equipée » (100002, paramètre interne) : refusées.
+        assert!(book.quote(45901, 1).is_none() && book.quote(45928, 1).is_none());
+    }
+
+    fn create_def(vars: &[f32], cost_item: (i32, i32, i32)) -> SpellDef {
+        let mut v = [0.0; 20];
+        v[..vars.len()].copy_from_slice(vars);
+        SpellDef {
+            weapons: Weapons::default(),
+            stage: 0,
+            state: None,
+            toggle_group: 0,
+            kind: SpellKind::CreateItem,
+            area: None,
+            hits: (1.0, 0.0),
+            self_only: true,
+            vars: v,
+            mp: (1000, 0),
+            cast: (5.0, 0.0),
+            cooldown: (64_800.0, -21_600.0),
+            group: 0,
+            range: 1,
+            cost_item,
+        }
+    }
+
+    #[test]
+    fn creation_follows_the_item_numbering() {
+        // Niveau 1 : objet de base ; niveau 2 : celui de 33 rangs plus loin (« … Niv. 2 »).
+        let d = create_def(&[691_101.0, 33.0, 1.0, 0.0], (800_102, 1, 0));
+        assert_eq!(creation(&d, 1), Some(Creation { products: [(691_101, 1), (0, 0), (0, 0)], cost: (800_102, 1) }));
+        assert_eq!(creation(&d, 2).map(|c| c.products[0]), Some((691_134, 1)));
+        // Couple sans quantité ou objet fractionnaire : absent, comme dans l'info-bulle.
+        let d = create_def(&[691_201.0, 0.0, 1.0, 0.0, 691_202.0, 0.0, 0.0, 0.0, 1.5, 0.0, 2.0, 0.0], (0, 0, 0));
+        assert_eq!(creation(&d, 1).map(|c| c.items().collect::<Vec<_>>()), Some(vec![(691_201, 1)]));
+        // Aucun objet, ou quantité consommée négative : refusée.
+        assert_eq!(creation(&create_def(&[0.0, 0.0, 1.0], (0, 0, 0)), 1), None);
+        assert_eq!(creation(&create_def(&[691_201.0, 0.0, 1.0], (800_102, -1, 0)), 1), None);
+        // Recharge de 12 h au niveau 1 : admise (plafond d'un jour), incantation inchangée.
+        let book = SpellBook { spells: HashMap::from([(45_801, create_def(&[691_201.0, 0.0, 1.0], (0, 0, 0)))]) };
+        let q = book.quote(45_801, 1).unwrap();
+        assert_eq!((q.kind, q.cast, q.cooldown, q.creation.map(|c| c.products[0])), (SpellKind::CreateItem, 500, 4_320_000, Some((691_201, 1))));
     }
 }

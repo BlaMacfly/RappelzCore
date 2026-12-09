@@ -833,3 +833,99 @@ Test unitaire `creature_casts_with_its_own_mp_cooldown_and_rewards_its_master`. 
 | Horloges FUN_0076d060, FUN_007707f0 / FUN_0076fd00 | `ev_183b857711c20f1fb93bd45b6ac391f222e588c988add2574bedea862ddc05a6` / `ev_fbb47acd092b1cad4d61a905ae25920f07e633b742df67d8018ecdf58a096bd1` |
 | Gestionnaire d'IHM FUN_009d3db0 (texte d'erreur) | `ev_d42a0d4beff30d3000d70a310f2b66179881c75bed853a2a19e7a50e3b5ef74f` |
 | Relecture FUN_006b0020, FUN_0070c850, FUN_0070d840 | `ev_6e078de1a1da72bb91cc25e01cf6479826b33a5ecefe96de7d41c68f63811181` |
+
+## 20. Création d'objets par la créature (effet 9001, 2026-12-09)
+
+### 20.1 Constats
+
+- **Données** (db_skill, lecture des tables libres) [O] :
+  - 73 lignes d'effet 9001, dont 72 valides (64812 ne l'est pas) ;
+  - toutes actives, inoffensives, sans cible à choisir (`is_need_target` 0, `target` 1, `uf_self`, `tf_summon`). Elles
+    ont une incantation de 5 s, une portée de 1, aucun état et `cool_time_group_id` 0. Le client vise donc la créature
+    elle-même (FUN_006c6f40, §19.1) ;
+  - seul le premier couple sert : v5..v20 sont nuls partout, `cost_item_count_per_skl` aussi ;
+  - 36 « Création : <matériau> » (45801–45829, 48005, 48035, 48065, 48095, 48133, 48155, 48175) :
+    - 1 000 PM, aucun objet consommé ;
+    - recharge de 64 800 − 21 600·L s, soit 12 h au niveau 1 et 6 h au niveau 2 ; 48175 : 43 200 s fixes ;
+    - un objet 691201 et suivants, le même à tous les niveaux (v2 = 0) ;
+  - 34 « Création : Potion de … » (45901–45929, 48012, 48040, 48069, 48099, 48135) :
+    - 2 000 PM, recharge de 3 600 s ;
+    - `cost_item` 100002 « Potion Equipée » ×1 ;
+    - potion v1 (691101 et suivants), puis la même « Niv. 2 » 33 rangs plus loin (v2 = 33 ; Cube 45928 : v2 = 1) ;
+  - 48160 et 48179, hors de tout arbre de créature :
+    - mêmes valeurs, mais `cost_item` 800102 « Flacon Vide Niv. 1 » ×1 ;
+    - objets sans rapport avec leur nom : 48160 « Potion de Mephisto » crée 691134 « Potion de Panthère Niv. 2 »,
+      48179 « Potion d'Amarylis » crée 691135 « Potion de VolatÎle Niv. 2 ». Données inachevées [D].
+- **Objets consommés** :
+  - 100001 « Flèches Equipées » et 100002 « Potion Equipée » sont du groupe 98, `wear_type` 1, avec pour info-bulle
+    « Type de paramètre utilisé à l'interne seulement. Création Interdite. » [O tables] ;
+  - les flacons vides 800100, 800102 (« Niv. 1 ») et 800104 (« Niv. 2 ») sont du groupe 97. Info-bulles de 800102 :
+    « Utilisé pour la création d'une Potion de Créature. » ; de 800104 : « … de niveau 2. » [O tables] ;
+  - aucun des identifiants 100001, 100002, 800100, 800102, 800104 et 691101 n'apparaît comme constante 32 bits dans
+    les sections exécutables du client [O balayage]. Le sens du coût n'est donc connu que du serveur ;
+  - hypothèse [?] : 100002 désignerait le flacon du niveau de la compétence (800102 au niveau 1, 800104 au niveau 2).
+    Elle n'est pas retenue faute de preuve.
+- **Info-bulle** [O] :
+  - texte db_string 2 000 009 001, avec trois couples (objet `v1+v2·slv`, quantité `v3+v4·slv`), (v5..v8), (v9..v12) ;
+  - chaque couple n'est affiché que si l'objet existe et que la quantité est non nulle ; ligne $1588
+    « Création de #@item@# #@value@# » ;
+  - `slv` (CSkillExValueSkillLv, vtable 0xd3af40, FUN_006ee970) lit le niveau du couple {fiche, niveau} posé par
+    FUN_006ebb10. Ce couple est en contexte +0x30, ou en +0x34 pour une compétence liée, évaluée au niveau 1 ;
+  - FUN_006ebb10 n'a aucun appelant direct : sa seule référence est l'emplacement de vtable 0xd3b29c. Le niveau que
+    l'info-bulle lui passe n'est pas établi [?].
+- **Règle du niveau** [D] : les tables ne concordent qu'avec **objet = v1 + v2·(niveau − 1)** :
+  - 45901 crée 691101 « Potion de Panthère » au niveau 1 et 691134 « Potion de Panthère Niv. 2 » au niveau 2 ;
+  - avec `v1 + v2·niveau`, le niveau 1 donnerait déjà « Niv. 2 », et le niveau 2 691167 « Potion de Cube », la potion
+    d'une autre créature ;
+  - même règle pour la quantité : v4 = 0 partout, donc sans effet.
+- **Client** [O] :
+  - la demande de la créature (FUN_006d1cc0, §19.1) ne contrôle ni l'objet consommé ni la place dans le sac ;
+  - un FIRE sans impact ne joue que le mouvement de fin (`skill_protocol.md` §2.1) ;
+  - les objets n'arrivent que par TS_SC_INVENTORY (207), TS_SC_UPDATE_ITEM_COUNT (255) et TS_SC_DESTROY_ITEM (254)
+    (`item_protocol.md`).
+
+### 20.2 Implémentation RappelzCore
+
+| Élément | Choix |
+|---|---|
+| Fiche | `SpellKind::CreateItem` (`rz-rappelz`). Trois couples lus : objet `v1+v2·(L−1)`, quantité `v3+v4·(L−1)` tronquée. Un couple est ignoré si l'objet n'est pas un entier positif ou si la quantité est nulle ; il en faut au moins un. Objet consommé : `cost_item` × (`cost_item_count` + `cost_item_count_per_skl`·L, comme les PM) **[D]** |
+| Refusées | les 34 compétences à `cost_item` 100001 ou 100002 (sens inconnu) : CASTING en erreur 6 et « Compétence de créature pas encore prise en charge. » |
+| Demande | celle de la créature (§19.2), qui doit se viser elle-même. Refus (code 6 et message) si un objet créé ou consommé est inconnu, si l'objet consommé manque dans le sac (porté ou à l'entrepôt, il ne compte pas), s'il manque un emplacement libre par objet créé, ou pendant un échange. Lancée par le joueur pour lui-même : « Compétence réservée aux créatures. » |
+| Déroulement | celui du §19.2 : CASTING de 5 s, 403 avant le FIRE, FIRE sans impact, PM de la créature. Au FIRE, le monde transmet la création à la session du maître (`WorldEvent::Created`). Elle revérifie le sac, retire l'objet consommé (254 ou 255), puis crée chaque objet dans une nouvelle pile (207), en base d'abord. Si la revérification échoue, rien n'est créé, le maître reçoit « Création impossible : … », et PM et recharge restent dépensés **[D]** |
+| Recharge | durées admises jusqu'à 24 h (une heure pour l'incantation et les états). Recharge en mémoire, propre à la créature : elle survit au renvoi et à la reconnexion, pas au redémarrage du serveur |
+| Non fait | coût 100001 / 100002 ; ajout à une pile existante (le serveur n'empile jamais) ; texte de réception (aucun n'est établi) |
+
+Validation sur la MariaDB de test isolée, avec `rz-bot --summon --creature-cast … --creature-self` (nouvelle option :
+la créature se vise elle-même dès son apparition) :
+- **Yéti** (carte 2 au niveau 100, 1 040 PM, 45805 au niveau 1 dans `pet_spell`) :
+  - CASTING de 500 cs sur elle-même ;
+  - 403 type 0 avant le FIRE : 45805, total 4 320 000, reste 4 320 000 ;
+  - FIRE : PM de la créature à 40, puis 207 avec 691205 « Fourrure de Yéti » ×1, enregistré en base (emplacement 30) ;
+  - relance immédiate : erreur 21 (PM) ;
+  - reconnexion 35 s plus tard et nouvelle invocation, PM pleins : le 403 de connexion porte le reste (4 315 793), et
+    la relance est refusée en erreur 22.
+- **Médor** (carte 3 au niveau 200, 2 040 PM, 48160 et 45901 dans `pet_spell`) :
+  - 48160 sans flacon : erreur 6 et « Objet requis manquant. » ;
+  - après `.additem 800102` : CASTING de 500 cs, 403 (48160, 360 000), FIRE avec PM à 40, TS_SC_DESTROY_ITEM du flacon,
+    puis 207 avec 691134 ×1. En base, le flacon est supprimé et la potion créée ;
+  - 45901 : erreur 6 et « Compétence de créature pas encore prise en charge. ».
+- Données remises à leur état d'origine après le test (cartes, `pet_spell`, sac, personnage).
+
+Tests unitaires :
+- `real_skills_follow_the_client_formulas` : 45801, 48160 aux niveaux 1 et 2, 45901 et 45928 refusées ;
+- `creation_follows_the_item_numbering` : couples, quantités, coût, recharge de 12 h ;
+- `creation_needs_known_items_the_cost_in_the_bag_and_free_slots` : sac, objets portés ou à l'entrepôt, sac plein ;
+- `creature_creation_fires_on_itself_without_impact_and_asks_its_master_for_the_items` : cible, FIRE sans impact,
+  événement au maître, recharge.
+
+**Non vérifié** :
+- le client graphique d'origine (animation, info-bulle, affichage de l'objet reçu) ;
+- le niveau passé à l'info-bulle (niveau ou niveau − 1) ;
+- ce que le serveur d'origine consomme pour 100001 / 100002 ;
+- le moment de son contrôle du sac (demande ou FIRE) et ses codes de refus.
+
+| Contenu | Evidence ID |
+|---|---|
+| FUN_006ee970 (`slv`) | `ev_3f12ea301df6be16baed74ce0a43ba44bfd50d0ca6d64ced806c455bac2c4523` |
+| FUN_006ebb10 (contexte de l'info-bulle) / sa seule référence 0xd3b29c | `ev_d9b87f82e2a9b14af4d15ed0be80330cf51476c76f92d6f483f815b88a27b730` / `ev_825cd90cd95109bf96c2374c1d1a1cba2bf09ceaa97b924fd4b83b3120d264a5` |
+| FUN_006d1cc0 / FUN_006c6f40 | voir §19 |

@@ -1,5 +1,5 @@
 //! Compétences actives (docs/re/skill_protocol.md) : dégâts (cible unique, zone, coups multiples),
-//! soins, états, invocation.
+//! soins, états, invocation, création d'objets par une créature (summon_protocol.md §20).
 //!
 //! Déroulement : contrôles → CASTING si la compétence a une incantation → FIRE, qui applique le
 //! coût et l'effet et démarre la recharge. Un mouvement, une annulation ou une condition perdue
@@ -216,6 +216,8 @@ impl World {
         let now = self.now();
         let position = match q.kind {
             SpellKind::Summon | SpellKind::Unsummon => return true,
+            // Sans cible à choisir, le client vise la créature elle-même (FUN_006c6f40) [O].
+            SpellKind::CreateItem => return target == caster,
             SpellKind::Heal | SpellKind::Bless | SpellKind::Toggle => match self.players.get(&target).filter(|t| t.hp > 0 && t.layer == p.layer) {
                 Some(t) => t.motion.position(now),
                 None => return false,
@@ -482,7 +484,8 @@ impl World {
             SpellKind::Toggle => result_payload(c.target, true, 0),
             // Le charme est annoncé par TS_SC_TAMING_INFO ; l'impact ne porte aucun message [D].
             SpellKind::Taming => result_payload(c.target, true, 0),
-            SpellKind::Summon | SpellKind::Unsummon => game::ScSkill::fire_payload(false, 0.0, 0, 1, &[]),
+            // Création : aucun impact ; les objets arrivent par l'inventaire (207 / 255 / 254).
+            SpellKind::Summon | SpellKind::Unsummon | SpellKind::CreateItem => game::ScSkill::fire_payload(false, 0.0, 0, 1, &[]),
         };
         // Recharge commune : totaux et restes des compétences apprises du même groupe.
         if q.cooldown > 0 {
@@ -509,6 +512,10 @@ impl World {
         }
         if let Some(packet) = self.spell_event(handle, &c, skill_type::FIRE, q.mp, payload) {
             self.broadcast_around(handle, &packet, true);
+        }
+        // Le sac appartient à la session du maître : elle crée les objets, en base d'abord.
+        if let (Some(creation), Some(p)) = (q.creation, self.players.get(&owner)) {
+            let _ = p.events.send(crate::world::WorldEvent::Created { skill: q.id, creation });
         }
         if matches!(q.kind, SpellKind::Physical | SpellKind::Magical) {
             for (target, _) in &vitals {
@@ -648,6 +655,8 @@ impl Session {
                 let creature_name = data.creatures.get(creature).map(|c| data.strings.get(c.name_id).to_string()).unwrap_or_default();
                 Action::Taming(crate::taming::Request { card, creature, creature_name, bonus: q.ratio as f32 })
             }
+            // Arbres de créatures seulement (tf_summon) : le sac visé est celui du maître.
+            SpellKind::CreateItem => return Err("Compétence réservée aux créatures.".into()),
             _ => self.effect_action(&q)?,
         };
         let known = self.known_spells();

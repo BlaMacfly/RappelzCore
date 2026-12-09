@@ -95,6 +95,8 @@ pub enum WorldEvent {
     TradeApplied { lost: Vec<(u32, u32)>, gained: Vec<rz_database::trade::Received>, gold_delta: i64 },
     /// Apprivoisement réussi : la carte (guid d'objet) reçoit la créature.
     Tamed { card: u32, creature: u32, name: String },
+    /// FIRE d'une création (9001) de la créature du joueur : objets à créer dans son sac.
+    Created { skill: u32, creation: rz_rappelz::spells::Creation },
 }
 
 pub struct PlayerEntity {
@@ -1345,7 +1347,8 @@ mod tests {
 
     fn spell_quote(kind: rz_rappelz::spells::SpellKind, cast: u32) -> rz_rappelz::spells::SpellQuote {
         rz_rappelz::spells::SpellQuote { id: 2001, level: 1, kind, mp: 5, cast, cooldown: 1000, group: 77,
-            range: Some(192.0), ratio: 1.0, flat: 0.0, hp_ratio: 0.0, state: None, area: None, hits: 1, self_only: false, toggle: None, stage: 401 }
+            range: Some(192.0), ratio: 1.0, flat: 0.0, hp_ratio: 0.0, state: None, area: None, hits: 1, self_only: false, toggle: None, stage: 401,
+            creation: None }
     }
 
     /// Paquets TAMING_INFO (mode, dompteur, cible) et textes @PARTY reçus.
@@ -1532,6 +1535,36 @@ mod tests {
         world.summons.get_mut(&h).unwrap().attack_target = None;
         world.summons.get_mut(&h).unwrap().hp = 0;
         assert_eq!(world.begin_spell(h, h, monster, q, crate::spells::Action::Effect, vec![]), Err("La créature est morte."));
+    }
+
+    #[test]
+    fn creature_creation_fires_on_itself_without_impact_and_asks_its_master_for_the_items() {
+        use rz_rappelz::spells::{Creation, SpellKind};
+        let (mut world, mut receivers) = test_world();
+        let pet = rz_database::pets::Pet { card: 5, entry: 1801, level: 10, exp: 0, name: "Yéti".into(), slot: 0 };
+        let h = crate::summons::summon_handle(5);
+        assert!(world.summon(1, &pet, 150.0, 24.0));
+        let monster = test_monster(&mut world);
+        world.update_visibility();
+        let (events, mut created) = tokio::sync::mpsc::unbounded_channel();
+        world.players.get_mut(&1).unwrap().events = events;
+        let mp = world.summons[&h].mp;
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        let creation = Creation { products: [(691_205, 1), (0, 0), (0, 0)], cost: (0, 0) };
+        let q = rz_rappelz::spells::SpellQuote { creation: Some(creation), self_only: true, ..spell_quote(SpellKind::CreateItem, 0) };
+        // Cible : la créature elle-même (sans cible à choisir), jamais un monstre.
+        assert_eq!(world.begin_spell(h, h, monster, q, crate::spells::Action::Effect, vec![]), Err("Cible invalide ou hors de portée."));
+        world.begin_spell(h, h, h, q, crate::spells::Action::Effect, vec![(2001, 1, 1000, 77)]).unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| created.try_recv().ok()).collect();
+        assert!(matches!(events.as_slice(), [WorldEvent::Created { skill: 2001, creation: c }] if *c == creation), "au maître, une fois");
+        let fire = std::iter::from_fn(|| receivers[0].try_recv().ok())
+            .filter(|p| p.id == game::ScSkill::ID).map(|p| game::ScSkill::from_packet(&p).unwrap()).collect::<Vec<_>>();
+        assert_eq!((fire.len(), fire[0].skill_type, fire[0].caster, fire[0].caster_mp), (1, game::skill_type::FIRE, h, mp - 5));
+        assert_eq!(fire[0].payload.len(), 9, "FIRE sans impact : seul le mouvement de fin");
+        assert_eq!(world.monsters[&monster].target, None, "aucun monstre touché");
+        // Recharge de la créature : un second essai est refusé, sans nouvel événement.
+        assert_eq!(world.begin_spell(h, h, h, q, crate::spells::Action::Effect, vec![]), Err(crate::spells::COOL_TIME_TEXT));
+        assert!(created.try_recv().is_err());
     }
 
     #[test]

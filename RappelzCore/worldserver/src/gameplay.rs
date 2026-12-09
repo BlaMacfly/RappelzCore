@@ -604,6 +604,7 @@ impl Session {
             }
             WorldEvent::AutoResurrect => self.resurrect(0).await?,
             WorldEvent::Tamed { card, creature, name } => self.tame_card(card, creature, name).await?,
+            WorldEvent::Created { skill, creation } => self.create_items(skill, creation).await?,
         }
         self.send_skill_catalog();
         Ok(())

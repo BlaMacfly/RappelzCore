@@ -124,6 +124,10 @@ struct Cli {
     /// appris) sur le premier monstre visible, puis une seconde fois juste après le FIRE (recharge).
     #[arg(long)]
     creature_cast: Option<u16>,
+    /// Avec --creature-cast : la créature se vise elle-même dès son apparition, comme le client pour
+    /// une compétence sans cible à choisir (création d'objets 9001).
+    #[arg(long)]
+    creature_self: bool,
     /// Jette au sol le premier objet du sac (TS_CS_DROP_ITEM).
     #[arg(long)]
     drop: bool,
@@ -454,7 +458,7 @@ async fn main() -> Result<()> {
                     let id = rz_rappelz::rdb::monster_id_decode(monster_id);
                     tracing::info!("[monde] monstre {h} visible (id {id}, {} PV)", creature.hp);
                     first_monster.get_or_insert(h);
-                    if let (Some(id), Some(c), 0) = (cli.creature_cast, my_summon, creature_casts) {
+                    if let (Some(id), Some(c), 0, false) = (cli.creature_cast, my_summon, creature_casts, cli.creature_self) {
                         creature_casts = 1;
                         let level = creature_levels.get(&c).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
                         tracing::info!("[compétence créature] {c} lance {id} niveau {level} sur {h}");
@@ -477,7 +481,8 @@ async fn main() -> Result<()> {
                     tracing::info!("[invocation] {name} (créature {code}, niveau {}, handle {h}) de {master} apparaît", creature.level);
                     if master == lr.handle {
                         my_summon = Some(h);
-                        if let (Some(id), Some(m), 0) = (cli.creature_cast, first_monster, creature_casts) {
+                        let target = if cli.creature_self { Some(h) } else { first_monster };
+                        if let (Some(id), Some(m), 0) = (cli.creature_cast, target, creature_casts) {
                             creature_casts = 1;
                             let level = creature_levels.get(&h).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
                             tracing::info!("[compétence créature] {h} lance {id} niveau {level} sur {m}");

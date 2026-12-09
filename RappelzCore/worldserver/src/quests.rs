@@ -531,7 +531,7 @@ impl Session {
     }
 
     /// Retire `count` exemplaires d'un objet du sac (piles entamées ou supprimées).
-    async fn consume_item(&mut self, item: u32, mut count: u32) -> Result<()> {
+    pub(crate) async fn consume_item(&mut self, item: u32, mut count: u32) -> Result<()> {
         let ctx = self.ctx.clone();
         let Some(g) = &mut self.in_game else { return Ok(()) };
         let owner = g.character.guid;
