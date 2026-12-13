@@ -142,8 +142,12 @@ struct StateApply {
 fn stage_plays(kind: SpellKind, stage: u16) -> bool {
     match kind {
         SpellKind::Physical | SpellKind::Magical => matches!(stage, 101 | 111 | 122 | 201 | 401 | 404 | 411 | 501 | 502),
-        SpellKind::Curse | SpellKind::Bless => matches!(stage, 401 | 501),
-        SpellKind::Heal => stage == 401,
+        SpellKind::Curse => matches!(stage, 401 | 501),
+        // 301 ne joue que le premier impact, 411 toute la liste à chaque acte ; l'état lui-même
+        // arrive par 505.
+        SpellKind::Bless => matches!(stage, 301 | 401 | 411 | 501),
+        // Soins non joués (301, 401 à plusieurs cibles) : PV par 509 (`SpellQuote::heals_played`).
+        SpellKind::Heal => matches!(stage, 301 | 401 | 411),
         // L'impact RESULT d'une bascule est purement visuel ; FIRE suffit à libérer le client.
         // Création : FIRE sans impact, seul le mouvement de fin est joué (skill_protocol.md §2.1) [O].
         SpellKind::Toggle | SpellKind::Summon | SpellKind::Unsummon | SpellKind::Taming | SpellKind::CreateItem => true,
@@ -160,6 +164,36 @@ pub struct ToggleQuote {
     pub upkeep: i32,
     /// Bascules qui s'excluent, 0 = aucune [D].
     pub group: u32,
+}
+
+/// Bénéficiaires d'un soin ou d'une bénédiction, selon `target` et `is_need_target`. Le client ne
+/// lit `target` que pour l'animation (§7) : le reste est au serveur, d'après les noms des
+/// compétences [D] (summon_protocol.md §21).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    /// Cible de la demande (`target` 1) ; le lanceur si la compétence n'a pas de cible à choisir.
+    Target,
+    /// Maître de la créature qui lance (101 : « Réconfort du Maître », « Martyr »).
+    Master,
+    /// La créature et son maître (102 : états « Unité : … »).
+    CasterAndMaster,
+    /// Alliés dans un rayon (unités du monde) autour de la cible, c'est-à-dire du lanceur s'il
+    /// n'y a pas de cible à choisir : 302 (rayon v6) et 521 (rayon v11) d'après l'info-bulle ;
+    /// 51 (« Guérison Massive ») dans la portée de la compétence, sans cible à choisir.
+    Zone { radius: f32 },
+}
+
+/// Qui en bénéficie [D, noms des colonnes] : `uf_self` (le lanceur, son maître et leurs
+/// créatures), `uf_party` (le groupe et ses créatures), `uf_neutral` (les autres) ; `tf_avatar`
+/// (personnages) et `tf_summon` (créatures).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Allies {
+    pub reach: Reach,
+    pub own: bool,
+    pub party: bool,
+    pub others: bool,
+    pub players: bool,
+    pub creatures: bool,
 }
 
 /// Zone autour de la cible principale [D pour le centre].
@@ -191,6 +225,8 @@ struct SpellDef {
     range: i32,
     /// `cost_item`, `cost_item_count`, `cost_item_count_per_skl` (création seulement).
     cost_item: (i32, i32, i32),
+    /// Soins et bénédictions seulement.
+    allies: Option<Allies>,
 }
 
 /// Compétence évaluée pour un niveau. Durées en centièmes de seconde.
@@ -223,6 +259,8 @@ pub struct SpellQuote {
     pub stage: u16,
     /// Création d'objets (9001).
     pub creation: Option<Creation>,
+    /// Bénéficiaires d'un soin ou d'une bénédiction.
+    pub allies: Option<Allies>,
 }
 
 impl SpellQuote {
@@ -235,6 +273,17 @@ impl SpellQuote {
             201 | 401 | 501 | 502 => (impacts, 1),
             404 => (impacts, impacts),
             _ => (targets.min(255) as u8, 1),
+        }
+    }
+
+    /// Le client joue-t-il les impacts de soin (20) de FIRE pour `targets` cibles ? Jamais sur
+    /// 301, sur 401 seulement avec une cible (au-delà : types 0, 1, 2, 10, 23), toujours sur 411
+    /// (§3.4) [O]. Sinon les PV passent par 509.
+    pub fn heals_played(&self, targets: usize) -> bool {
+        match self.stage {
+            411 => true,
+            401 => targets == 1,
+            _ => false,
         }
     }
 
@@ -327,7 +376,27 @@ fn shape(effect: i32, v: &[f32; 20]) -> Option<(SpellKind, Option<Area>, (f32, f
         232 if (10..=12).all(|n| var(n) == 0.0) => (SpellKind::Magical, None, (var(7), var(8))),
         261 if (7..=9).all(|n| var(n) == 0.0) => (SpellKind::Magical, Some(area(var(10), var(11), var(12))?), one),
         263 => (SpellKind::Magical, Some(area(var(10), var(11), var(12))?), (var(7), var(8))),
-        501 => (SpellKind::Heal, None, one),
+        // 521 : même formule que 501, aux alliés dans le rayon v11 (`reach`).
+        501 | 521 => (SpellKind::Heal, None, one),
+        _ => return None,
+    })
+}
+
+/// Bénéficiaires d'un soin ou d'une bénédiction (`Reach`). `zone` : rayon de la formule (302,
+/// 521), en unités de la table. Autres codes de `target` (3, 4, 6, 21, 31, 32…) : refusés.
+fn reach(r: Row<'_>, zone: Option<f32>) -> Option<Reach> {
+    let chosen = match r.int("is_need_target") {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let radius = |units: f32| (1.0..=50.0).contains(&units).then_some(Reach::Zone { radius: units * RANGE_UNIT });
+    Some(match (r.int("target"), zone) {
+        (1, None) => Reach::Target,
+        (2, Some(units)) => radius(units)?,
+        (51, units) if !chosen => radius(units.unwrap_or(r.int("cast_range") as f32))?,
+        (101, None) => Reach::Master,
+        (102, None) if !chosen => Reach::CasterAndMaster,
         _ => return None,
     })
 }
@@ -341,11 +410,21 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
     let vars: [f32; 20] = std::array::from_fn(|i| r.float(&format!("var{}", i + 1)));
     let mut state = None;
     let (mut area, mut hits) = (None, (1.0, 0.0));
+    // Rayon d'un soin ou d'une bénédiction de zone, en unités de la table.
+    let mut zone = None;
     let kind = match (id, r.int("effect_type")) {
         // Les états supplémentaires (v1..v5) ne sont pas pris en charge.
         (_, 301) if vars[..5].iter().all(|v| *v == 0.0) => {
             let (kind, apply) = state_of(r, states)?;
             state = Some(apply);
+            kind
+        }
+        // Bénédiction de zone : rayon v6 (§8.2) ; v7 n'est pas lu par l'info-bulle [?]. Les malus
+        // de zone (302 nuisible) restent refusés.
+        (_, 302) if vars[..5].iter().all(|v| *v == 0.0) && r.int("is_harmful") == 0 => {
+            let (kind, apply) = state_of(r, states)?;
+            state = Some(apply);
+            zone = Some(vars[5]);
             kind
         }
         // Autres états (v4, v5…) non pris en charge ; v3 ne concerne que l'amélioration.
@@ -361,6 +440,9 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         (_, effect) => {
             let kind;
             (kind, area, hits) = shape(effect, &vars)?;
+            if effect == 521 {
+                zone = Some(vars[10]);
+            }
             if r.int("state_id") != 0 {
                 state = Some(state_of(r, states)?.1);
             }
@@ -372,21 +454,35 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         return None;
     }
     let mut self_only = false;
+    let mut allies = None;
     if !matches!(kind, SpellKind::Summon | SpellKind::Unsummon) {
         let harmful = !matches!(kind, SpellKind::Heal | SpellKind::Bless | SpellKind::Toggle | SpellKind::CreateItem);
         // Sans cible à choisir (§5.3) : la demande vise le lanceur.
         self_only = !harmful && r.int("is_need_target") == 0;
         let toggle = kind == SpellKind::Toggle;
         let creation = kind == SpellKind::CreateItem;
+        let beneficial = matches!(kind, SpellKind::Heal | SpellKind::Bless);
+        if beneficial {
+            let flag = |c: &str| r.int(c) == 1;
+            allies = Some(Allies {
+                reach: reach(r, zone)?,
+                own: flag("uf_self"),
+                party: flag("uf_party"),
+                others: flag("uf_neutral"),
+                players: flag("tf_avatar"),
+                creatures: flag("tf_summon"),
+            });
+        }
         // Une création peut consommer un objet du sac (`cost_item`, `cost_item_count`).
         let free = |c: &str| (toggle && c == "is_toggle") || (creation && c.starts_with("cost_item"));
         let supported = MUST_BE_ZERO.iter().all(|c| free(c) || (r.float(c) == 0.0 && r.int(c) == 0))
             && !(creation && (INTERNAL_COST_ITEMS.contains(&r.int("cost_item")) || !self_only))
             && (!toggle || self_only)
-            && (r.int("target") == 1 || (area.is_some() && r.int("target") == 2))
+            && (beneficial || r.int("target") == 1 || (area.is_some() && r.int("target") == 2))
             && (self_only || r.int("is_need_target") == 1)
             && r.int("is_harmful") == i32::from(harmful)
-            && (area.is_none() || (r.int("uf_self") == 0 && r.int("tf_monster") == 1));
+            && (area.is_none() || (r.int("uf_self") == 0 && r.int("tf_monster") == 1))
+            && allies.is_none_or(|a: Allies| a.players || a.creatures);
         if !supported {
             return None;
         }
@@ -411,6 +507,7 @@ fn definition(r: Row<'_>, states: &StateBook, stages: &HashMap<u32, u16>) -> Opt
         } else {
             (0, 0, 0)
         },
+        allies,
     };
     for (_, field, value) in OVERRIDES.iter().filter(|o| o.0 == id) {
         match field {
@@ -503,6 +600,7 @@ impl SpellBook {
             hits,
             self_only: d.self_only,
             stage: d.stage,
+            allies: d.allies,
         })
     }
 }
@@ -582,6 +680,27 @@ mod tests {
         assert_eq!((c(1), c(2)), (Some(((691134, 1), (800102, 1))), Some(((691167, 1), (800102, 1)))));
         // Potions à « Potion Equipée » (100002, paramètre interne) : refusées.
         assert!(book.quote(45901, 1).is_none() && book.quote(45928, 1).is_none());
+        // Soins et bénédictions (summon_protocol.md §21). 48237 Faim de Loup (102) : la créature
+        // et son maître, « soi » seulement.
+        let (kind, a) = book.quote(48237, 1).and_then(|q| Some((q.kind, q.allies?))).unwrap();
+        assert_eq!((kind, a.reach, a.own, a.party, a.others), (SpellKind::Bless, Reach::CasterAndMaster, true, false, false));
+        // 45710 Stimulation : Vitalité (302, étape 301) : zone de 10 × 12 autour de la créature.
+        let q = book.quote(45710, 1).unwrap();
+        assert_eq!((q.kind, q.stage, q.self_only), (SpellKind::Bless, 301, true));
+        assert_eq!(q.allies.map(|a| (a.reach, a.party, a.others)), Some((Reach::Zone { radius: 120.0 }, true, false)));
+        // 4201 Soins de Créature : une créature seulement ; 45108 Prière : joueur ou créature.
+        let a = book.quote(4201, 1).and_then(|q| q.allies).unwrap();
+        assert_eq!((a.reach, a.players, a.creatures), (Reach::Target, false, true));
+        assert_eq!(book.quote(45108, 1).and_then(|q| q.allies).map(|a| (a.players, a.creatures)), Some((true, true)));
+        // 63204 Guérison Massive (51, étape 411) : portée de 30 × 12 autour du lanceur, soins joués.
+        let q = book.quote(63204, 1).unwrap();
+        assert_eq!((q.kind, q.self_only, q.allies.map(|a| a.reach), q.heals_played(5)), (SpellKind::Heal, true, Some(Reach::Zone { radius: 360.0 }), true));
+        // 48225 Bubulle (102, étape 401) : deux soignés, impacts de soin non joués.
+        let q = book.quote(48225, 1).unwrap();
+        assert_eq!((q.allies.map(|a| a.reach), q.heals_played(1), q.heals_played(2)), (Some(Reach::CasterAndMaster), true, false));
+        // Refusées : matériau de créature consommé (46005 Hymne à la Vie, 46021), état d'un genre
+        // non pris en charge (45131 Réconfort du Maître).
+        assert!([46005, 46021, 45131].iter().all(|id| book.quote(*id, 1).is_none()));
     }
 
     fn create_def(vars: &[f32], cost_item: (i32, i32, i32)) -> SpellDef {
@@ -603,6 +722,7 @@ mod tests {
             group: 0,
             range: 1,
             cost_item,
+            allies: None,
         }
     }
 

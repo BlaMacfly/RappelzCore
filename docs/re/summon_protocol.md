@@ -783,7 +783,7 @@ Tests unitaires :
 | Élément | Choix |
 |---|---|
 | Demande | TS_CS_SKILL dont `caster` est le handle d'une créature du joueur (`creature_skills.rs`). Refus si la créature n'est pas à lui, n'est pas invoquée, est morte ou montée, si la compétence n'est pas apprise au niveau demandé (`pet_spell`) ou si son genre n'est pas encore pris en charge. Le refus « monté » du cavalier ne s'applique qu'à ses propres demandes |
-| Genres ouverts | dégâts physiques et magiques (cible unique, zone, coups multiples) et malédictions, tous sur des monstres : 112 des 477 compétences actives des arbres de créature. Soins, bénédictions et bascules (cibles joueur ou créature) restent refusés, comme les 355 compétences sans fiche prise en charge |
+| Genres ouverts | dégâts physiques et magiques (cible unique, zone, coups multiples) et malédictions, tous sur des monstres : 112 des 477 compétences actives des arbres de créature. Soins, bénédictions et bascules (cibles joueur ou créature) restent refusés, comme les 355 compétences sans fiche prise en charge. Soins et bénédictions : ouverts depuis au §21 |
 | Déroulement | celui du joueur (`spells.rs`) : CASTING si la compétence a une incantation, FIRE, ou CANCEL. `caster` = créature, `caster_hp` / `caster_mp` = ceux de la créature. La créature ne suit plus son maître pendant l'incantation ; un déplacement, une attaque ou une cible perdue annule sans coût ni recharge |
 | Portée | `cast_range` × 12, ou portée d'attaque de la créature (db_creature `attack_range`) si −1, plus la marge de 45 habituelle |
 | Coût, puissance | PM **de la créature**, débités au FIRE. Puissance : règle provisoire selon le niveau, comme ses coups (attaque 12 + 4 × niveau, magie 10 + 2 × niveau), états compris **[D]** |
@@ -791,7 +791,7 @@ Tests unitaires :
 | Réponse | **aucun TS_SC_RESULT** pour une demande de créature. Refus : CASTING en erreur avec la créature pour lanceur, au maître seul. Codes 22 (recharge, texte 335) et 21 (PM, texte 305), affichés par le client ; sinon code 6, sans texte ni relance (≠ 2), et message du serveur |
 | Récompense | monstre tué par la compétence : au maître, comme les coups de la créature (EXP et JP partagés, créature invoquée comprise) **[D]** |
 | Régénération | créature invoquée hors combat : 5 % des PV et PM toutes les 3 s, 5 s après son dernier coup donné ou reçu ou sa dernière compétence, comme le joueur **[D]** |
-| Non fait | passifs de créature (aucun effet), soins et bénédictions de créature, IA de lancement côté serveur pour un client sans IA, code 2 (TOO_FAR) pour faire rapprocher la créature |
+| Non fait | passifs de créature (aucun effet), soins et bénédictions de créature (faits depuis, §21), IA de lancement côté serveur pour un client sans IA, code 2 (TOO_FAR) pour faire rapprocher la créature |
 
 Validation (MariaDB de test isolée, `rz-bot --summon --summon-code 1801 --creature-cast …`, Yéti passé au niveau 10 avec
 45105 et 40002 au niveau 1 dans `pet_spell`, Loup 719 posé par `.spawn` après l'invocation) :
@@ -929,3 +929,104 @@ Tests unitaires :
 | FUN_006ee970 (`slv`) | `ev_3f12ea301df6be16baed74ce0a43ba44bfd50d0ca6d64ced806c455bac2c4523` |
 | FUN_006ebb10 (contexte de l'info-bulle) / sa seule référence 0xd3b29c | `ev_d9b87f82e2a9b14af4d15ed0be80330cf51476c76f92d6f483f815b88a27b730` / `ev_825cd90cd95109bf96c2374c1d1a1cba2bf09ceaa97b924fd4b83b3120d264a5` |
 | FUN_006d1cc0 / FUN_006c6f40 | voir §19 |
+
+## 21. Soins et bénédictions des créatures et sur les créatures (2026-12-13)
+
+### 21.1 Constats
+
+- **Choix de la cible par le client** (FUN_006c6f40, appelée par FUN_006d1cc0 pour le joueur comme pour la créature, §19.1) [O] :
+  - `is_need_target` (rec+0xd) ≠ 1 : la cible est le lanceur, donc la créature pour une compétence de créature ;
+  - pas de cible sélectionnée : le lanceur si la compétence est une bascule (rec+0xf), ou si elle est bénéfique (rec+0xc = 0)
+    avec `tf_avatar` (rec+0xc0) ou `tf_summon` (rec+0xc1). Sinon, si une option du client vaut 1 (+0x298), le monstre le plus
+    proche à 360 (FUN_006ad3b0) ; sinon refus ;
+  - compétence bénéfique et cible sélectionnée : refus si `is_corpse` (rec+0xe) ne correspond pas à l'octet +0x630 de la cible
+    (mort [D]). Si vtbl+0x280 de la cible est faux, la cible est gardée selon son type (FUN_00954980) :
+    - 4 (créature) : toujours ;
+    - 0 (personnage) : si `tf_avatar` ou `tf_summon` ;
+    - 3 (monstre) : si `tf_monster` (rec+0xc2) ;
+  - si vtbl+0x280 est vrai : la cible est gardée si elle est du groupe (FUN_006f71d0) ou de la guilde (vtbl+0x54) et que le bit
+    0xb de FUN_00954ed0 est le même pour elle et pour le lanceur. Sinon :
+    - `tf_avatar` : l'objet désigné par vtbl+0x228 du lanceur, à défaut le lanceur ;
+    - `tf_summon` et lanceur de type 4 : le lanceur, c'est-à-dire la créature elle-même ;
+    - sinon refus (texte 307) ;
+  - types d'objet : FUN_00954980 rend 2 pour un objet au sol (`ground_item_protocol.md`) ; 0, 3 et 4 se déduisent des branches
+    ci-dessus [D] ;
+  - `uf_self`, `uf_party`, `uf_guild`, `uf_neutral` et `uf_purple` n'ont aucun lecteur ici ; seul `uf_enemy` (rec+0xbf) sert, pour
+    les compétences nuisibles. Le client n'envoie qu'une cible : **la zone et le filtrage fin appartiennent au serveur** ;
+  - rectification de `skill_protocol.md` §5.3 : la « redirection sur la créature si `tf_summon` » ne vaut que pour une créature qui
+    lance la compétence. Le client ne redirige jamais un joueur vers sa créature.
+- **Données** (db_skill, tables libres ; compétences actives, valides et bénéfiques des effets 301, 302, 501, 521) [O tables] :
+  - champ `target` (rec+0xc7), sur 386 lignes : 1 (193), 2 (124), 51 (11), 101 (6), 102 (19). Codes plus rares : 31 (18), 21 (4),
+    45 (4), 32 (3), 3 (2), 4 et 6 (1 chacun) ;
+  - 102 n'apparaît qu'avec `is_need_target` = 0 ; 51 aussi, sauf une ligne. Les 6 lignes en 101 ont `is_need_target` = 1 ;
+  - ces 6 lignes en 101 sont des compétences de créature. 45131, 45526 et 45527 posent les états 12661, 145525 et 145526 : ils
+    sont dans la table des états, mais d'un genre que `StateBook` ne prend pas en charge. 45129, 45132 et 48233 coûtent des PV ;
+  - rayon de zone : v6 pour 302, v11 pour 521 (info-bulles, `skill_protocol.md` §8.2) ;
+  - 18 compétences de créature entre 46001 et 46021 (11 en 302, 7 en 521) consomment un matériau de créature (`cost_item` 691201
+    à 691218, ×1). Aucune des 10 lignes 521 n'est prise en charge.
+- **Impacts joués** (`skill_protocol.md` §3.3–3.4) [O] :
+  - un soin (ADD_HP) n'est joué qu'en 401 à une seule cible ou en 411 ;
+  - en 401 à plusieurs cibles, l'acte i ne joue l'impact i que s'il est de type 0, 1, 2, 10 ou 23 ; en 301, seul l'impact 0 est
+    joué, et jamais un soin. Les RESULT (10) d'une bénédiction sont donc joués ;
+  - sans impact joué, la file PV du lanceur reste en attente jusqu'à un 509 ou un CASTING de ce lanceur ; un 509 vide la file de
+    son handle ;
+  - un 509 avec le handle d'une créature du joueur met à jour sa fiche, que le joueur la voie ou non (§13.1).
+
+### 21.2 Implémentation RappelzCore
+
+| Élément | Choix |
+|---|---|
+| Fiche | soins (`SpellKind::Heal`, effets 501 et 521) et bénédictions (`SpellKind::Bless`, effets 301 et 302 inoffensifs sans états supplémentaires) portent leurs bénéficiaires (`Allies`, `rz-rappelz`) : une portée et les drapeaux `uf_self`, `uf_party`, `uf_neutral`, `tf_avatar` et `tf_summon`. Il faut `tf_avatar` ou `tf_summon` |
+| Portée | selon `target` **[D]** : **1** la cible de la demande ; **2** une zone autour d'elle ; **51**, sans cible à choisir, une zone autour du lanceur ; **101** le maître de la créature, quelle que soit la cible demandée ; **102**, sans cible à choisir, le lanceur et son maître. Rayon : v6 (302), v11 (521), à défaut `cast_range` pour 51, × 12, admis de 1 à 50. Autres codes refusés |
+| Bénéficiaires | type d'abord : personnage si `tf_avatar`, créature invoquée si `tf_summon`. Puis le lien avec le lanceur : même maître (la créature, son maître et ses autres créatures) si `uf_self` ; groupe du maître si `uf_party` ; tout autre si `uf_neutral` **[D]**. Vivants et sur la même couche |
+| Zone | centre = cible de la demande ; bénéficiaires vus par le maître du lanceur (ou le lanceur lui-même), la cible d'abord, puis du plus proche au plus lointain, 50 au plus |
+| 102 | le lanceur, puis son maître s'il est vivant et voit sa créature **[D]** |
+| Lancement | par le joueur (§16 de `skill_protocol.md`) ou par la créature (§19.2, `creature_skills.rs` ouvre soins et bénédictions). Cible choisie contrôlée à la demande : type, lien, portée, visibilité, couche |
+| FIRE | un ADD_HP (13 octets : PV finaux, montant) par soigné, ou un RESULT de genre 10 (état posé ou non) par béni ; compteurs selon `skill_protocol.md` §3.4 |
+| Soin | montant de la règle du joueur, d'après la puissance du lanceur (§19.2 pour une créature) et les PV max de chaque bénéficiaire ; plafonné aux PV max |
+| PV affichés | soin joué par le client (401 à une cible, 411) : 509 pour ceux qui voient le soigné sans voir le lanceur, et fiche de la créature chez son maître. Soin non joué (301, 401 à plusieurs cibles) : 509 avec le montant à tous ceux qui voient le soigné et au maître d'une créature, plus un 509 du lanceur s'il n'est pas soigné, pour vider sa file PV |
+| États | posés sur une créature comme sur un joueur : 505 à l'entourage et au maître, renvoyés à l'apparition de la créature, retirés à son renvoi. Leurs bonus valent pour l'attaque et la défense de la créature, pas pour ses PV et PM max **[D]**. Les soins périodiques d'un état s'appliquent aux créatures, et la fiche suit |
+| Total | compétences des arbres de créature lançables : 182 sur 477 (146 avant ce lot), dont 8 soins et 28 bénédictions. Arbres de métier : 38 bénédictions (19 avant) et 8 soins (7). Toute la table : 420 compétences actives prises en charge au niveau 1 (321 avant) |
+| Non fait | 101 (aucune compétence ouverte) ; 521 (aucune ligne prise en charge, 7 coûtent un matériau) et les 302 de créature à matériau ; `uf_guild` et `uf_purple` ; soin réservé aux créatures (`tf_summon` seul) lancé par un joueur sur lui-même : refusé, sans redirection vers sa créature |
+
+Validation sur la MariaDB de test isolée, avec `rz-bot`. Nouvelles options : `--creature-on-master` (la créature vise son
+maître), `--cast-creature` (le joueur vise sa créature) ; avec `--summon`, `--cast-self` attend l'apparition de la créature.
+- **Yéti** (carte au niveau 100 : 2 080 PV, 1 040 PM ; Rcore ramené à 200 PV) :
+  - 48225 sur lui-même : CASTING de 200 cs, puis FIRE à 2 impacts (2 cibles × 1 acte). Soin de 0 sur le Yéti (PV pleins) et
+    de 665 sur Rcore (497 → 1 162) ; PM de la créature 1 040 → 775 ;
+  - 401 à deux cibles, donc soin non joué : 509 du Yéti, puis 509 de Rcore avec le montant 665 affiché. Relance refusée en
+    erreur 22 ;
+  - 45108 sur son maître (cible choisie) : FIRE sans incantation, un impact, soin de 148 (PV 645), PM 919. Soin joué : aucun
+    509 pour Rcore.
+- **Médor** (niveau 100) :
+  - 45710 (zone de 120, étape 301) : CASTING de 100 cs, puis FIRE à 2 impacts RESULT. État 145709 niveau 8 (1 000 cs) posé sur
+    Médor et sur Rcore ; PV max de Rcore 1 980 → 2 013 pendant l'état ;
+  - 48237 (102) : FIRE à 2 impacts, état 145013 niveau 1 (1 100 cs) sur Médor et sur Rcore.
+- **Rcore** :
+  - 4201 sur son Yéti (niveau 10), qui combat un Loup de Ullr posé par `.spawn` : soin de 9 (271 → 280), puis de 8 à la relance
+    (272 → 280). Après chaque FIRE, la fiche du Yéti (509) part au maître ; PM 160 → 105 ;
+  - 4201 sur lui-même (créatures seulement) : refus, « Cible invalide ou hors de portée. » ;
+  - 2621 (zone de 72 autour de lui), Yéti invoqué : FIRE à 2 impacts, état 1014 niveau 10 (360 000 cs) sur Rcore et sur le Yéti.
+- Aucun avertissement ni erreur du serveur. Données remises à leur état d'origine (cartes, `pet_spell`, réglages, personnage,
+  monstre posé).
+
+Tests unitaires :
+- `real_skills_follow_the_client_formulas` (`rz-rappelz`) : portées et drapeaux de 48237, 45710, 4201, 45108, 63204 et 48225 ;
+  46005, 46021 et 45131 refusées ;
+- `creature_heals_itself_and_its_master_with_shown_vitals` ;
+- `zone_bless_reaches_own_side_then_the_party_and_stays_on_the_creature` ;
+- `player_heals_creatures_by_flags_and_the_master_card_follows` ;
+- `master_reach_aims_at_the_master_and_only_from_a_creature` ;
+- `periodic_heal_on_a_creature_updates_its_card`.
+
+**Non vérifié** :
+- le client graphique d'origine (animations, nombres affichés, icônes d'état sur la créature, fiche) ;
+- les règles officielles des bénéficiaires (`uf_*`), du centre et du rayon des zones, et du nombre de cibles ;
+- la condition officielle pour le maître dans 102 (vie, distance, visibilité) ;
+- la puissance officielle des soins de créature, et l'effet des états sur les PV et PM max d'une créature.
+
+| Contenu | Evidence ID |
+|---|---|
+| FUN_006c6f40 (choix de la cible), pseudo-code / assembleur | `ev_31775c2d90cdc9a0376363fe09a03a9ed159745f92dfcce68aa2312def4b4b16` / `ev_04c0e8d7fb6a0edbc1caba247e834486c238ca8e0b2f1e38becae5a9bbb568b2` |
+| Impacts joués, file PV | voir `skill_protocol.md` §3.3–3.4 |
+| 509 d'une créature (fiche, kind 0x37) | voir §13.1 |

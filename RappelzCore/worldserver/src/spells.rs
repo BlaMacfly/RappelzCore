@@ -1,6 +1,10 @@
 //! Compétences actives (docs/re/skill_protocol.md) : dégâts (cible unique, zone, coups multiples),
 //! soins, états, invocation, création d'objets par une créature (summon_protocol.md §20).
 //!
+//! Soins et bénédictions visent des joueurs et des créatures invoquées : la cible, le maître de
+//! la créature, la créature et son maître, ou les alliés d'une zone, selon `target` et les
+//! drapeaux de la compétence (summon_protocol.md §21).
+//!
 //! Déroulement : contrôles → CASTING si la compétence a une incantation → FIRE, qui applique le
 //! coût et l'effet et démarre la recharge. Un mouvement, une annulation ou une condition perdue
 //! donne CANCEL, sans coût ni recharge. Les restaurations de PM restent dans `casting.rs`.
@@ -17,7 +21,7 @@ use rz_database::pets::Pet;
 use rz_proto::msg::{self, Message};
 use rz_proto::msg_game::{self as game, id as gid, skill_hit, skill_type};
 use rz_proto::{RawPacket, Writer};
-use rz_rappelz::spells::{Area, SpellKind, SpellQuote};
+use rz_rappelz::spells::{Allies, Area, Reach, SpellKind, SpellQuote};
 use rz_rappelz::spells::StateQuote;
 use rz_rappelz::states::{Stat, StateDef};
 
@@ -31,6 +35,8 @@ const RANGE_SLACK: f32 = 45.0;
 const MELEE_RANGE: f32 = 24.0;
 /// db_creature `attack_range` : centièmes d'unité de portée × 12, comme STAT_INFO +0x47 [D].
 pub(crate) const RANGE_UNIT_PER_POINT: f32 = 12.0 / 100.0;
+/// Bénéficiaires d'un soin ou d'une bénédiction de zone au plus, par FIRE [D].
+const MAX_ALLIES: usize = 50;
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
@@ -139,9 +145,24 @@ fn result_payload(target: u32, success: bool, kind: i32) -> Vec<u8> {
     w.finish(0).body
 }
 
-fn heal_payload(target: u32, hp: i32, amount: i32) -> Vec<u8> {
+/// Impact d'un soin (ADD_HP, 13 octets) ou d'une bénédiction (RESULT, 10 octets, genre 10) [O].
+#[derive(Clone, Copy, Debug)]
+enum AllyHit {
+    Heal { target: u32, hp: i32, amount: i32 },
+    State { target: u32, landed: bool },
+}
+
+/// Queue FIRE d'un soin ou d'une bénédiction : un impact par bénéficiaire, compteurs selon l'étape.
+fn ally_payload(q: &SpellQuote, hits: &[AllyHit]) -> Vec<u8> {
+    let (target_count, fire_count) = q.fire_counts(hits.len());
     let mut w = Writer::new();
-    w.bool(false).f32(0.0).u8(1).u8(1).u16(1).u8(skill_hit::ADD_HP).u32(target).i32(hp).i32(amount);
+    w.bool(false).f32(0.0).u8(target_count).u8(fire_count).u16(hits.len() as u16);
+    for hit in hits {
+        match *hit {
+            AllyHit::Heal { target, hp, amount } => w.u8(skill_hit::ADD_HP).u32(target).i32(hp).i32(amount),
+            AllyHit::State { target, landed } => w.u8(skill_hit::RESULT).u32(target).bool(landed).i32(10),
+        };
+    }
     w.finish(0).body
 }
 
@@ -218,7 +239,19 @@ impl World {
             SpellKind::Summon | SpellKind::Unsummon => return true,
             // Sans cible à choisir, le client vise la créature elle-même (FUN_006c6f40) [O].
             SpellKind::CreateItem => return target == caster,
-            SpellKind::Heal | SpellKind::Bless | SpellKind::Toggle => match self.players.get(&target).filter(|t| t.hp > 0 && t.layer == p.layer) {
+            // Joueur ou créature admis par les drapeaux ; 101 : le maître de la créature qui lance.
+            SpellKind::Heal | SpellKind::Bless => {
+                let Some(a) = q.allies else { return false };
+                let fits = match a.reach {
+                    Reach::Master => target != caster && target == self.caster_owner(caster),
+                    _ => q.self_only || self.ally_fits(caster, target, &a),
+                };
+                match self.ally_spot(target, now).filter(|t| fits && t.2 == p.layer) {
+                    Some((x, y, _)) => (x, y),
+                    None => return false,
+                }
+            }
+            SpellKind::Toggle => match self.players.get(&target).filter(|t| t.hp > 0 && t.layer == p.layer) {
                 Some(t) => t.motion.position(now),
                 None => return false,
             },
@@ -251,6 +284,116 @@ impl World {
             .collect();
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         found.into_iter().take(usize::from(area.max_targets)).map(|(_, h)| h).collect()
+    }
+
+    /// Joueur ou créature invoquée vivante : position et couche.
+    fn ally_spot(&self, handle: u32, now: u32) -> Option<(f32, f32, u8)> {
+        if let Some(p) = self.players.get(&handle) {
+            let (x, y) = p.motion.position(now);
+            return (p.hp > 0).then_some((x, y, p.layer));
+        }
+        let s = self.summons.get(&handle).filter(|s| s.hp > 0)?;
+        let (x, y) = s.motion.position(now);
+        Some((x, y, s.layer))
+    }
+
+    /// Bénéficiaire admis par les drapeaux de la compétence [D, summon_protocol.md §21] :
+    /// personnage (`tf_avatar`) ou créature (`tf_summon`), puis même maître que le lanceur
+    /// (`uf_self`), groupe de ce maître (`uf_party`) ou autres (`uf_neutral`).
+    fn ally_fits(&self, caster: u32, handle: u32, a: &Allies) -> bool {
+        let kind = if self.summons.contains_key(&handle) { a.creatures } else { a.players && self.players.contains_key(&handle) };
+        if !kind {
+            return false;
+        }
+        let (mine, theirs) = (self.caster_owner(caster), self.caster_owner(handle));
+        if mine == theirs {
+            return a.own;
+        }
+        let guid = |h: u32| self.players.get(&h).map(|p| p.guid);
+        let party = match (guid(mine), guid(theirs)) {
+            (Some(m), Some(t)) => self.parties.group(m).is_some_and(|g| g.members.iter().any(|x| x.guid == t)),
+            _ => false,
+        };
+        if party { a.party } else { a.others }
+    }
+
+    /// Bénéficiaires au FIRE, la cible de la demande d'abord. Zone : centrée sur la cible (le
+    /// lanceur s'il n'y a pas de cible à choisir), alliés vus par le maître, du plus proche au
+    /// plus lointain.
+    fn recipients(&self, caster: u32, target: u32, q: &SpellQuote) -> Vec<u32> {
+        let Some(a) = q.allies else { return Vec::new() };
+        let now = self.now();
+        let master = self.caster_owner(caster);
+        match a.reach {
+            Reach::Target | Reach::Master => vec![target],
+            // Le maître s'il est en vie et voit sa créature [D].
+            Reach::CasterAndMaster => {
+                let mut found = vec![caster];
+                if master != caster && self.ally_spot(master, now).is_some() && self.can_see(master, caster, now) {
+                    found.push(master);
+                }
+                found
+            }
+            Reach::Zone { radius } => {
+                let Some((x, y, layer)) = self.ally_spot(target, now) else { return Vec::new() };
+                let mut found: Vec<(f32, u32)> = self
+                    .players
+                    .keys()
+                    .chain(self.summons.keys())
+                    .copied()
+                    .filter(|h| (*h == caster || self.can_see(master, *h, now)) && self.ally_fits(caster, *h, &a))
+                    .filter_map(|h| {
+                        let (hx, hy, hl) = self.ally_spot(h, now)?;
+                        let d = if h == target { -1.0 } else { ((hx - x).powi(2) + (hy - y).powi(2)).sqrt() };
+                        (hl == layer && d <= radius).then_some((d, h))
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                found.into_iter().take(MAX_ALLIES).map(|(_, h)| h).collect()
+            }
+        }
+    }
+
+    /// Rend des PV (ou des PM) à un joueur ou à une créature invoquée vivante, sans dépasser le
+    /// maximum : (gain, valeur finale).
+    pub(crate) fn add_vital(&mut self, handle: u32, hp: bool, amount: i32) -> Option<(i32, i32)> {
+        let add = |current: &mut i32, max: i32| {
+            let before = *current;
+            *current = current.saturating_add(amount.max(0)).min(max).max(before);
+            (*current - before, *current)
+        };
+        if let Some(t) = self.players.get_mut(&handle).filter(|t| t.hp > 0) {
+            let done = if hp { add(&mut t.hp, t.max_hp) } else { add(&mut t.mp, t.max_mp) };
+            (t.enter.creature.hp, t.enter.creature.mp) = (t.hp, t.mp);
+            return Some(done);
+        }
+        let s = self.summons.get_mut(&handle).filter(|s| s.hp > 0)?;
+        Some(if hp { add(&mut s.hp, s.max_hp) } else { add(&mut s.mp, s.max_mp) })
+    }
+
+    /// 509 d'un joueur ou d'une créature invoquée ; `shown` ≠ 0 affiche ce montant.
+    pub(crate) fn vitals_of(&self, handle: u32, shown: i32) -> Option<RawPacket> {
+        if let Some(t) = self.players.get(&handle) {
+            return Some(World::hpmp_packet(handle, t.hp, t.max_hp, t.mp, t.max_mp, shown));
+        }
+        let s = self.summons.get(&handle)?;
+        Some(World::hpmp_packet(handle, s.hp, s.max_hp, s.mp, s.max_mp, shown))
+    }
+
+    /// Fiche de la créature chez son maître : 509, qu'il la voie ou non (§19) [O].
+    pub(crate) fn refresh_card(&self, handle: u32) {
+        if let (Some(master), Some(packet)) = (self.summons.get(&handle).map(|s| s.master), self.vitals_of(handle, 0)) {
+            self.send_to(master, packet);
+        }
+    }
+
+    /// 509 avec le montant, pour qui voit le joueur ou la créature (et le maître de celle-ci).
+    fn show_vitals(&self, handle: u32, shown: i32) {
+        let Some(packet) = self.vitals_of(handle, shown) else { return };
+        self.broadcast_around(handle, &packet, true);
+        if let Some(master) = self.summons.get(&handle).map(|s| s.master) {
+            self.to_master(master, handle, packet);
+        }
     }
 
     pub(crate) fn begin_spell(
@@ -289,6 +432,8 @@ impl World {
         if q.cast > 0 && p.moving {
             return Err("Impossible en se déplaçant.");
         }
+        // 101 : le maître de la créature, quelle que soit la cible de la demande [D].
+        let target = if q.allies.is_some_and(|a| a.reach == Reach::Master) { self.caster_owner(handle) } else { target };
         if !self.spell_target_ok(handle, target, &q) {
             return Err("Cible invalide ou hors de portée.");
         }
@@ -408,6 +553,8 @@ impl World {
         let mut posed = Vec::new();
         // Vitaux finaux des cibles, pour ceux qui les voient sans voir le lanceur.
         let mut vitals = Vec::new();
+        // Soignés : (bénéficiaire, gain).
+        let mut healed = Vec::new();
         let state = match (&c.action, q.state) {
             (Action::State(def), Some(s)) => Some((s, def.clone())),
             _ => None,
@@ -458,20 +605,32 @@ impl World {
                 }
                 fire_hits(&hits, &q)
             }
+            // Montant selon les PV max de chaque bénéficiaire.
             SpellKind::Heal => {
-                let t = self.players.get_mut(&c.target).unwrap();
-                let before = t.hp;
-                t.hp = t.hp.saturating_add(q.nominal(power, t.max_hp)).min(t.max_hp);
-                t.enter.creature.hp = t.hp;
-                let amount = t.hp - before;
-                vitals.push((c.target, World::hpmp_packet(c.target, t.hp, t.max_hp, t.mp, t.max_mp, amount)));
-                let payload = heal_payload(c.target, t.hp, amount);
-                if lands(&state) {
-                    posed.push(c.target);
+                let mut hits = Vec::new();
+                for target in self.recipients(handle, c.target, &q) {
+                    let max = self.players.get(&target).map(|t| t.max_hp).or_else(|| self.summons.get(&target).map(|s| s.max_hp)).unwrap_or(0);
+                    let Some((amount, hp)) = self.add_vital(target, true, q.nominal(power, max)) else { continue };
+                    healed.push((target, amount));
+                    hits.push(AllyHit::Heal { target, hp, amount });
+                    if lands(&state) {
+                        posed.push(target);
+                    }
                 }
-                payload
+                ally_payload(&q, &hits)
             }
-            SpellKind::Curse | SpellKind::Bless => {
+            SpellKind::Bless => {
+                let mut hits = Vec::new();
+                for target in self.recipients(handle, c.target, &q) {
+                    let landed = lands(&state);
+                    if landed {
+                        posed.push(target);
+                    }
+                    hits.push(AllyHit::State { target, landed });
+                }
+                ally_payload(&q, &hits)
+            }
+            SpellKind::Curse => {
                 if lands(&state) {
                     posed.push(c.target);
                 }
@@ -512,6 +671,24 @@ impl World {
         }
         if let Some(packet) = self.spell_event(handle, &c, skill_type::FIRE, q.mp, payload) {
             self.broadcast_around(handle, &packet, true);
+        }
+        // Soin non joué par le client (301, 401 à plusieurs cibles, §3.4) : 509 avec le montant pour
+        // tous, et pour le lanceur, dont la file PV ne serait jamais vidée (§3.3). Soin joué : 509
+        // pour qui ne voit pas le lanceur, et fiche de créature du maître.
+        if q.heals_played(healed.len()) {
+            for &(target, amount) in &healed {
+                if let Some(packet) = self.vitals_of(target, amount) {
+                    vitals.push((target, packet));
+                }
+                self.refresh_card(target);
+            }
+        } else if !healed.is_empty() {
+            for &(target, amount) in &healed {
+                self.show_vitals(target, amount);
+            }
+            if !healed.iter().any(|h| h.0 == handle) {
+                self.show_vitals(handle, 0);
+            }
         }
         // Le sac appartient à la session du maître : elle crée les objets, en base d'abord.
         if let (Some(creation), Some(p)) = (q.creation, self.players.get(&owner)) {

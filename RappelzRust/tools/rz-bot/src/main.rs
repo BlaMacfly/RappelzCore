@@ -63,12 +63,16 @@ struct Cli {
     /// Lance cette compétence (niveau 1) sur le premier monstre visible, jusqu'à sa mort.
     #[arg(long)]
     cast: Option<u16>,
-    /// Avec --cast : vise son propre personnage (bonus, soins).
+    /// Avec --cast : vise son propre personnage (bonus, soins). Avec --summon : une fois sa créature
+    /// apparue (zone qui doit l'atteindre).
     #[arg(long)]
     cast_self: bool,
     /// Avec --cast : ne vise que les monstres de cet id (Monster.dbc).
     #[arg(long)]
     cast_on: Option<u32>,
+    /// Avec --cast et --summon : vise sa propre créature dès son apparition (soins, bénédictions).
+    #[arg(long)]
+    cast_creature: bool,
     /// Avec --cast : après le FIRE (apprivoisement), attaque la cible jusqu'à sa mort.
     #[arg(long)]
     then_attack: bool,
@@ -128,6 +132,9 @@ struct Cli {
     /// une compétence sans cible à choisir (création d'objets 9001).
     #[arg(long)]
     creature_self: bool,
+    /// Avec --creature-cast : la créature vise son maître dès son apparition (soins, bénédictions).
+    #[arg(long)]
+    creature_on_master: bool,
     /// Jette au sol le premier objet du sac (TS_CS_DROP_ITEM).
     #[arg(long)]
     drop: bool,
@@ -398,7 +405,7 @@ async fn main() -> Result<()> {
     // Échange : partenaire, verrous et confirmations vus.
     let (mut trade_partner, mut requested) = (None::<u32>, false);
     let (mut frozen, mut confirmed, mut processed) = (std::collections::HashSet::<u32>::new(), std::collections::HashSet::<u32>::new(), false);
-    if let (Some(id), true) = (cli.cast, cli.cast_self) {
+    if let (Some(id), true, false) = (cli.cast, cli.cast_self, cli.summon) {
         cast_target = Some(lr.handle);
         w.send(&skill(id, lr.handle, lr.handle)).await?;
     }
@@ -458,13 +465,13 @@ async fn main() -> Result<()> {
                     let id = rz_rappelz::rdb::monster_id_decode(monster_id);
                     tracing::info!("[monde] monstre {h} visible (id {id}, {} PV)", creature.hp);
                     first_monster.get_or_insert(h);
-                    if let (Some(id), Some(c), 0, false) = (cli.creature_cast, my_summon, creature_casts, cli.creature_self) {
+                    if let (Some(id), Some(c), 0, false) = (cli.creature_cast, my_summon, creature_casts, cli.creature_self || cli.creature_on_master) {
                         creature_casts = 1;
                         let level = creature_levels.get(&c).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
                         tracing::info!("[compétence créature] {c} lance {id} niveau {level} sur {h}");
                         w.send(&game::CsSkill { skill_level: level, ..skill(id, c, h) }).await?;
                     }
-                    if let (Some(id), None, true) = (cli.cast, cast_target, cli.cast_on.is_none_or(|on| on == id)) {
+                    if let (Some(id), None, true) = (cli.cast, cast_target, !cli.cast_creature && !cli.cast_self && cli.cast_on.is_none_or(|on| on == id)) {
                         cast_target = Some(h);
                         w.send(&skill(id, lr.handle, h)).await?;
                     }
@@ -481,7 +488,21 @@ async fn main() -> Result<()> {
                     tracing::info!("[invocation] {name} (créature {code}, niveau {}, handle {h}) de {master} apparaît", creature.level);
                     if master == lr.handle {
                         my_summon = Some(h);
-                        let target = if cli.creature_self { Some(h) } else { first_monster };
+                        if let (Some(id), true, None) = (cli.cast, cli.cast_creature, cast_target) {
+                            cast_target = Some(h);
+                            tracing::info!("[compétence] {id} sur sa créature {h}");
+                            w.send(&skill(id, lr.handle, h)).await?;
+                        }
+                        if let (Some(id), true, None) = (cli.cast, cli.cast_self, cast_target) {
+                            cast_target = Some(lr.handle);
+                            tracing::info!("[compétence] {id} sur soi, sa créature {h} apparue");
+                            w.send(&skill(id, lr.handle, lr.handle)).await?;
+                        }
+                        let target = match (cli.creature_self, cli.creature_on_master) {
+                            (true, _) => Some(h),
+                            (_, true) => Some(lr.handle),
+                            _ => first_monster,
+                        };
                         if let (Some(id), Some(m), 0) = (cli.creature_cast, target, creature_casts) {
                             creature_casts = 1;
                             let level = creature_levels.get(&h).and_then(|k| k.get(&i32::from(id))).copied().unwrap_or(1);
@@ -594,15 +615,30 @@ async fn main() -> Result<()> {
                 match (phase, hit) {
                     ("CASTING", _) if error != 0 => tracing::info!("[compétence] {} CASTING refusé : erreur {error}", s.skill_id),
                     ("CASTING", _) => tracing::info!("[compétence] {} CASTING {} cs", s.skill_id, int(0)),
-                    ("FIRE", Some(game::skill_hit::RESULT)) => tracing::info!("[compétence] {} FIRE état posé : {}, PM {}", s.skill_id, s.payload.get(14) == Some(&1), s.caster_mp),
-                    ("FIRE", Some(20)) => tracing::info!("[compétence] {} FIRE soin {} (PV {}), PM {}", s.skill_id, int(18), int(14), s.caster_mp),
                     ("FIRE", Some(_)) => {
-                        // Un impact de 32 octets par coup et par cible.
+                        // Impacts de taille variable selon leur type (skill_protocol.md §3.1).
                         let n = u16::from_le_bytes([s.payload[7], s.payload[8]]);
-                        tracing::info!("[compétence] {} FIRE {n} impacts, {} cibles × {} coups, PM {}", s.skill_id, s.payload[5], s.payload[6], s.caster_mp);
-                        for k in 0..usize::from(n) {
-                            let o = 9 + 32 * k;
-                            tracing::info!("[compétence]   → {} : {} dégâts (PV {})", int(o + 1), int(o + 10), int(o + 5));
+                        tracing::info!("[compétence] {} FIRE sur {}, {n} impacts, {} cibles × {} actes, PM {}", s.skill_id, s.target, s.payload[5], s.payload[6], s.caster_mp);
+                        let mut o = 9;
+                        for _ in 0..n {
+                            let Some(&kind) = s.payload.get(o) else { break };
+                            match kind {
+                                game::skill_hit::RESULT => tracing::info!("[compétence]   → {} : état posé {}", int(o + 1), s.payload.get(o + 5) == Some(&1)),
+                                game::skill_hit::ADD_HP => tracing::info!("[compétence]   → {} : soin {} (PV {})", int(o + 1), int(o + 9), int(o + 5)),
+                                _ => tracing::info!("[compétence]   → {} : {} dégâts (PV {})", int(o + 1), int(o + 10), int(o + 5)),
+                            }
+                            o += match kind {
+                                0 | 1 => 32,
+                                2 => 45,
+                                10 => 10,
+                                20 | 21 => 13,
+                                22 => 25,
+                                23 => 23,
+                                30 => 19,
+                                40 | 41 => 36,
+                                42 => 17,
+                                _ => break,
+                            };
                         }
                     }
                     _ => tracing::info!("[compétence] {} {phase}, PM {}", s.skill_id, s.caster_mp),
@@ -620,7 +656,8 @@ async fn main() -> Result<()> {
                     w.send(&skill(id, lr.handle, target)).await?;
                 }
                 if let (Some(id), Some(target)) = (cli.cast, cast_target) {
-                    if phase == "FIRE" && hit != Some(game::skill_hit::RESULT) && int(14) > 0 {
+                    // Dégâts seulement : relance tant que la cible vit.
+                    if phase == "FIRE" && matches!(hit, Some(0..=2)) && int(14) > 0 {
                         tokio::time::sleep(Duration::from_millis(1100)).await;
                         w.send(&skill(id, lr.handle, target)).await?;
                     }
@@ -650,8 +687,11 @@ async fn main() -> Result<()> {
             }
             gid::TS_SC_HPMP => {
                 let v = game::ScHpMp::from_packet(&p)?;
-                if v.handle == lr.handle {
-                    tracing::info!("[vitaux] PV {}/{} PM {}/{}", v.hp, v.max_hp, v.mp, v.max_mp);
+                if v.handle != lr.handle {
+                    // Autre joueur, créature (fiche du maître) ou monstre.
+                    tracing::info!("[vitaux] {} : PV {}/{} PM {}/{} (montant {}, affiché {})", v.handle, v.hp, v.max_hp, v.mp, v.max_mp, v.add_hp, v.need_to_display);
+                } else {
+                    tracing::info!("[vitaux] PV {}/{} PM {}/{} (montant {}, affiché {})", v.hp, v.max_hp, v.mp, v.max_mp, v.add_hp, v.need_to_display);
                     if let (0, Some(kind)) = (v.hp, cli.resurrect) {
                         tokio::time::sleep(Duration::from_secs(6)).await;
                         tracing::info!("[mort] demande de résurrection, type {kind}");

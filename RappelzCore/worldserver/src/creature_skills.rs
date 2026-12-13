@@ -207,9 +207,8 @@ impl Session {
         if req.skill_level == 0 || req.skill_level > level {
             return Err("Compétence non apprise par la créature.".into());
         }
-        // Cibles monstres, ou la créature elle-même pour une création : soins, bénédictions et
-        // bascules visent des joueurs ou la créature.
-        if !matches!(q.kind, SpellKind::Physical | SpellKind::Magical | SpellKind::Curse | SpellKind::CreateItem) {
+        // Bascules (102 « Unity ») : pas encore. Soins et bénédictions : `spells.rs`.
+        if !matches!(q.kind, SpellKind::Physical | SpellKind::Magical | SpellKind::Curse | SpellKind::CreateItem | SpellKind::Heal | SpellKind::Bless) {
             return Err("Compétence de créature pas encore prise en charge.".into());
         }
         if let Some(c) = &q.creation {

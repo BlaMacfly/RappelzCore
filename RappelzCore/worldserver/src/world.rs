@@ -1346,9 +1346,13 @@ mod tests {
     }
 
     fn spell_quote(kind: rz_rappelz::spells::SpellKind, cast: u32) -> rz_rappelz::spells::SpellQuote {
+        use rz_rappelz::spells::{Allies, Reach, SpellKind};
+        // Soins et bénédictions : la cible, joueur ou créature, quelle qu'elle soit.
+        let allies = matches!(kind, SpellKind::Heal | SpellKind::Bless)
+            .then_some(Allies { reach: Reach::Target, own: true, party: true, others: true, players: true, creatures: true });
         rz_rappelz::spells::SpellQuote { id: 2001, level: 1, kind, mp: 5, cast, cooldown: 1000, group: 77,
             range: Some(192.0), ratio: 1.0, flat: 0.0, hp_ratio: 0.0, state: None, area: None, hits: 1, self_only: false, toggle: None, stage: 401,
-            creation: None }
+            creation: None, allies }
     }
 
     /// Paquets TAMING_INFO (mode, dompteur, cible) et textes @PARTY reçus.
@@ -1820,6 +1824,139 @@ mod tests {
         let hp = world.players[&1].hp;
         world.begin_spell(1, guid, 1, q, crate::spells::Action::Effect, vec![]).unwrap();
         assert!(world.players[&1].hp > hp);
+    }
+
+    /// Créature du joueur 1 (Yéti niveau 10, 280 PV max, carte 5), vue des deux joueurs.
+    fn summoned(world: &mut World) -> u32 {
+        let pet = rz_database::pets::Pet { card: 5, entry: 1801, level: 10, exp: 0, name: "Yéti".into(), slot: 0 };
+        assert!(world.summon(1, &pet, 150.0, 24.0));
+        world.update_visibility();
+        crate::summons::summon_handle(5)
+    }
+
+    /// Soin ou bénédiction aux bénéficiaires donnés, sans part de l'attaque.
+    fn ally_quote(kind: rz_rappelz::spells::SpellKind, reach: rz_rappelz::spells::Reach) -> rz_rappelz::spells::SpellQuote {
+        let mut q = spell_quote(kind, 0);
+        q.allies = q.allies.map(|a| rz_rappelz::spells::Allies { reach, ..a });
+        q.ratio = 0.0;
+        q
+    }
+
+    #[test]
+    fn creature_heals_itself_and_its_master_with_shown_vitals() {
+        use rz_rappelz::spells::{Reach, SpellKind};
+        let (mut world, mut receivers) = test_world();
+        let h = summoned(&mut world);
+        world.summons.get_mut(&h).unwrap().hp = 10;
+        let mut q = ally_quote(SpellKind::Heal, Reach::CasterAndMaster);
+        (q.self_only, q.flat) = (true, 30.0);
+        // Sans cible à choisir : la demande vise la créature elle-même.
+        assert!(world.begin_spell(h, h, 1, q, crate::spells::Action::Effect, vec![]).is_err());
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        world.begin_spell(h, h, h, q, crate::spells::Action::Effect, vec![]).unwrap();
+        assert_eq!((world.summons[&h].hp, world.players[&1].hp, world.players[&2].hp), (40, 80, 50));
+        let packets: Vec<_> = std::iter::from_fn(|| receivers[0].try_recv().ok()).collect();
+        let fire = packets.iter().filter(|p| p.id == game::ScSkill::ID).map(|p| game::ScSkill::from_packet(p).unwrap()).last().unwrap();
+        // Deux ADD_HP de 13 octets, que le client ne joue pas à l'étape 401 : 509 avec le montant.
+        assert_eq!((fire.target, fire.payload[5], fire.payload.len()), (h, 2, 9 + 2 * 13));
+        assert_eq!((fire.payload[9], fire.payload[22]), (game::skill_hit::ADD_HP, game::skill_hit::ADD_HP));
+        let shown: Vec<_> = packets.iter().filter(|p| p.id == game::ScHpMp::ID).map(|p| game::ScHpMp::from_packet(p).unwrap())
+            .filter(|v| v.need_to_display).map(|v| (v.handle, v.add_hp, v.hp)).collect();
+        assert_eq!(shown, vec![(h, 30, 40), (1, 30, 80)]);
+    }
+
+    #[test]
+    fn zone_bless_reaches_own_side_then_the_party_and_stays_on_the_creature() {
+        use rz_rappelz::spells::{Allies, Reach, SpellKind, StateQuote};
+        use rz_rappelz::states::StateDef;
+        let (mut world, mut receivers) = test_world();
+        let h = summoned(&mut world);
+        let def = StateDef::fixture(1001, false, Some((Stat::Attack, 0.5)), None);
+        let mut q = ally_quote(SpellKind::Bless, Reach::Zone { radius: 120.0 });
+        q.allies = q.allies.map(|a| Allies { others: false, ..a });
+        (q.self_only, q.stage) = (true, 301);
+        q.state = Some(StateQuote { id: 1001, level: 1, duration: 200, chance: 100.0 });
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        world.begin_spell(1, 1, 1, q, crate::spells::Action::State(def.clone()), vec![]).unwrap();
+        // Hors groupe, le joueur 2 n'en profite pas ; la créature du lanceur, si.
+        assert_eq!((world.state_packets(1).len(), world.state_packets(h).len(), world.state_packets(2).len()), (1, 1, 0));
+        let fire = std::iter::from_fn(|| receivers[0].try_recv().ok()).filter(|p| p.id == game::ScSkill::ID)
+            .map(|p| game::ScSkill::from_packet(&p).unwrap()).last().unwrap();
+        assert_eq!((fire.payload[5], fire.payload.len()), (2, 9 + 2 * 10));
+        assert_eq!((fire.payload[9], fire.payload[19]), (game::skill_hit::RESULT, game::skill_hit::RESULT));
+        // En groupe : le joueur 2 aussi.
+        let member = |guid: u32| crate::party::Member { guid, name: format!("Player{guid}"), level: 1, job: 0 };
+        world.parties.create(member(1), "G").unwrap();
+        world.parties.invite(1, 2, 0, 7).unwrap();
+        world.parties.join(member(2), None, None, 0).unwrap();
+        world.cast_cooldowns.clear();
+        world.begin_spell(1, 1, 1, q, crate::spells::Action::State(def), vec![]).unwrap();
+        assert_eq!(world.state_packets(2).len(), 1);
+        // L'état de la créature : bonus d'attaque, renvoyé à son ENTER, gardé au tic, retiré au renvoi.
+        assert!(world.power_of(h, false) > crate::gameplay::attack_for(10));
+        assert!(world.summon_enter(h, world.now()).unwrap().iter().any(|p| p.id == game::ScState::ID));
+        world.tick_states(world.now());
+        assert_eq!(world.state_packets(h).len(), 1);
+        assert!(world.unsummon(h));
+        assert!(world.state_packets(h).is_empty());
+    }
+
+    #[test]
+    fn player_heals_creatures_by_flags_and_the_master_card_follows() {
+        use rz_rappelz::spells::{Allies, Reach, SpellKind};
+        let (mut world, mut receivers) = test_world();
+        let h = summoned(&mut world);
+        world.summons.get_mut(&h).unwrap().hp = 10;
+        let mut q = ally_quote(SpellKind::Heal, Reach::Target);
+        q.allies = q.allies.map(|a| Allies { players: false, others: false, ..a });
+        q.flat = 25.0;
+        // Créatures seulement : ni soi-même, ni la créature d'un autre joueur hors groupe.
+        assert!(world.begin_spell(1, 1, 1, q, crate::spells::Action::Effect, vec![]).is_err());
+        assert!(world.begin_spell(2, 2, h, q, crate::spells::Action::Effect, vec![]).is_err());
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        world.begin_spell(1, 1, h, q, crate::spells::Action::Effect, vec![]).unwrap();
+        assert_eq!(world.summons[&h].hp, 35);
+        let packets: Vec<_> = std::iter::from_fn(|| receivers[0].try_recv().ok()).collect();
+        let fire = packets.iter().filter(|p| p.id == game::ScSkill::ID).map(|p| game::ScSkill::from_packet(p).unwrap()).last().unwrap();
+        assert_eq!((fire.target, fire.payload[9], fire.payload.len()), (h, game::skill_hit::ADD_HP, 9 + 13));
+        // Impact joué (une cible à l'étape 401) : 509 sans nombre pour la fiche du maître.
+        let card: Vec<_> = packets.iter().filter(|p| p.id == game::ScHpMp::ID).map(|p| game::ScHpMp::from_packet(p).unwrap())
+            .map(|v| (v.handle, v.hp, v.need_to_display)).collect();
+        assert_eq!(card, vec![(h, 35, false)]);
+    }
+
+    #[test]
+    fn master_reach_aims_at_the_master_and_only_from_a_creature() {
+        use rz_rappelz::spells::{Reach, SpellKind};
+        let (mut world, mut receivers) = test_world();
+        let h = summoned(&mut world);
+        let mut q = ally_quote(SpellKind::Heal, Reach::Master);
+        q.flat = 5.0;
+        assert!(world.begin_spell(1, 1, 1, q, crate::spells::Action::Effect, vec![]).is_err(), "un joueur n'a pas de maître");
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        // Cible de la demande quelconque : le FIRE vise le maître.
+        world.begin_spell(h, h, 2, q, crate::spells::Action::Effect, vec![]).unwrap();
+        assert_eq!((world.players[&1].hp, world.players[&2].hp), (55, 50));
+        let fire = std::iter::from_fn(|| receivers[0].try_recv().ok()).filter(|p| p.id == game::ScSkill::ID)
+            .map(|p| game::ScSkill::from_packet(&p).unwrap()).last().unwrap();
+        assert_eq!(fire.target, 1);
+    }
+
+    #[test]
+    fn periodic_heal_on_a_creature_updates_its_card() {
+        use rz_rappelz::spells::StateQuote;
+        use rz_rappelz::states::{Pulse, StateDef};
+        let (mut world, mut receivers) = test_world();
+        let h = summoned(&mut world);
+        world.summons.get_mut(&h).unwrap().hp = 10;
+        let regen = StateDef::fixture(1003, false, None, Some((Pulse::HealHp, 100, 30.0)));
+        assert!(world.apply_state(h, 1, &StateQuote { id: 1003, level: 1, duration: 150, chance: 100.0 }, regen, 0));
+        for rx in &mut receivers { while rx.try_recv().is_ok() {} }
+        world.tick_states(world.now() + 101);
+        assert!(world.summons[&h].hp > 10);
+        let packets: Vec<_> = std::iter::from_fn(|| receivers[0].try_recv().ok()).collect();
+        assert!(packets.iter().any(|p| p.id == game::ScStateDamage::ID));
+        assert!(packets.iter().filter(|p| p.id == game::ScHpMp::ID).any(|p| game::ScHpMp::from_packet(p).unwrap().handle == h));
     }
 
     #[test]

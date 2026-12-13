@@ -3,7 +3,8 @@
 //!
 //! Côté client rien n'expire : chaque retrait est un TS_SC_STATE de niveau 0 avec la même clé
 //! (porteur, state_handle, code). Les états ne sont pas sauvegardés : ils tombent à la mort, à
-//! la déconnexion et à l'arrêt du serveur.
+//! la déconnexion et à l'arrêt du serveur ; ceux d'une créature invoquée, aussi à son renvoi.
+//! Ses modificateurs valent pour ses coups et sa défense, pas pour ses PV et PM max [D].
 
 use rz_proto::msg::Message;
 use rz_proto::msg_game as game;
@@ -274,7 +275,9 @@ impl World {
     pub(crate) fn tick_states(&mut self, now: u32) {
         let bearers: Vec<u32> = self.states.bearers.keys().copied().collect();
         for b in bearers {
-            let alive = self.players.get(&b).is_some_and(|p| p.hp > 0) || self.monsters.get(&b).is_some_and(|m| m.alive());
+            let alive = self.players.get(&b).is_some_and(|p| p.hp > 0)
+                || self.monsters.get(&b).is_some_and(|m| m.alive())
+                || self.summons.get(&b).is_some_and(|s| s.hp > 0);
             if !alive {
                 self.clear_states(b);
                 continue;
@@ -312,15 +315,11 @@ impl World {
                 }
                 (game::state_damage::DAMAGE, amount, m.hp)
             }
+            // Joueur ou créature invoquée.
             Pulse::HealHp | Pulse::HealMp => {
-                let Some(t) = self.players.get_mut(&bearer) else { return };
-                let (current, max) = if p.pulse == Pulse::HealHp { (&mut t.hp, t.max_hp) } else { (&mut t.mp, t.max_mp) };
-                let before = *current;
-                *current = current.saturating_add(amount).min(max);
-                let (gain, now_at) = (*current - before, *current);
-                t.enter.creature.hp = t.hp;
-                t.enter.creature.mp = t.mp;
-                (if p.pulse == Pulse::HealHp { game::state_damage::HEAL_HP } else { game::state_damage::HEAL_MP }, gain, now_at)
+                let hp = p.pulse == Pulse::HealHp;
+                let Some((gain, now_at)) = self.add_vital(bearer, hp, amount) else { return };
+                (if hp { game::state_damage::HEAL_HP } else { game::state_damage::HEAL_MP }, gain, now_at)
             }
         };
         let total = {
@@ -331,6 +330,7 @@ impl World {
         let dead = kind == game::state_damage::DAMAGE && result == 0;
         let packet = game::ScStateDamage { caster, target: bearer, state_code: code, state_level: level, kind, value, result, last: last || dead, total };
         self.broadcast_around(bearer, &packet.to_packet(), true);
+        self.refresh_card(bearer);
         if kind == game::state_damage::DAMAGE && value > 0 {
             self.wake(bearer);
         }

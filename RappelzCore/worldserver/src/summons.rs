@@ -97,6 +97,8 @@ impl World {
         if let Some(movement) = Self::move_packet(handle, s.layer, &s.motion, now) {
             out.push(movement);
         }
+        // Bénédictions en cours, comme pour un joueur ou un monstre.
+        out.extend(self.state_packets(handle));
         Some(out)
     }
 
@@ -148,9 +150,12 @@ impl World {
     pub fn unsummon(&mut self, handle: u32) -> bool {
         // Le cavalier descend avant que la créature ne disparaisse (321 puis 305).
         self.unmount(handle);
-        if self.summons.remove(&handle).is_none() {
+        if !self.summons.contains_key(&handle) {
             return false;
         }
+        // Ses états ne passent pas à la prochaine invocation (même handle, celui de la carte).
+        self.clear_states(handle);
+        self.summons.remove(&handle);
         let effect = game::Handle::<{ gid::TS_SC_UNSUMMON }>(handle).to_packet();
         self.hide(handle, Some(effect));
         true
@@ -193,7 +198,7 @@ impl World {
     }
 
     /// Paquet de fiche pour un maître qui ne voit pas (ou plus) sa créature.
-    fn to_master(&self, master: u32, handle: u32, packet: RawPacket) {
+    pub(crate) fn to_master(&self, master: u32, handle: u32, packet: RawPacket) {
         if self.players.get(&master).is_some_and(|p| !p.visible.contains(&handle)) {
             self.send_to(master, packet);
         }

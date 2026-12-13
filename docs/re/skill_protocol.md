@@ -330,9 +330,11 @@ sont testées aussi comme doubles. Chaque vf_* est un booléen de même nom dans
 - `rec+0xd` = 0 : cible = soi. = 1 : cible sélectionnée. = 2 : **cible = 0 et position choisie à la souris** pour les types d'effet
   271, 272, 303 et 153 (FUN_0079c590).
 - Nuisible (`rec+0xc`) : accepté si `tf_monster` (0xc2) ou `uf_enemy` (0xbf) ; cadavre exigé si `rec+0xe`.
-- Bénéfique, cible amie (groupe, vtbl+0x280…) ; sinon redirection sur soi si `tf_avatar`, sur la créature si `tf_summon` ;
-  sans cible : soi si bascule (`rec+0xf`) ou `tf_avatar` / `tf_summon`. Les autres uf_* (self, party, guild, neutral, purple)
-  n'ont pas de lecteur certain : le filtrage fin appartient au serveur.
+- Bénéfique : cible gardée selon son type (créature toujours, personnage si `tf_avatar` ou `tf_summon`, monstre si `tf_monster`) ;
+  si vtbl+0x280 est vrai, gardée seulement dans le groupe ou la guilde, sinon redirigée sur soi (`tf_avatar`) ou, pour une créature
+  qui lance, sur elle-même (`tf_summon`). Sans cible : soi si bascule (`rec+0xf`) ou `tf_avatar` / `tf_summon`. Les autres uf_*
+  (self, party, guild, neutral, purple) n'ont aucun lecteur : le filtrage fin appartient au serveur. Relecture complète :
+  `summon_protocol.md` §21.1 (rectifie « sur la créature si `tf_summon` » : le client ne redirige jamais un joueur vers sa créature).
 
 ### 5.4 Portée, position, niveau [O]
 
@@ -371,7 +373,7 @@ sont testées aussi comme doubles. Chaque vf_* est un booléen de même nom dans
 | delay_cooltime (0xaa) | `base/100 + per_skl/100 × niveau` s ; réduction `(base / 100 entier) × ep × mode` |
 | cool_time_group_id (0xb6) | recharge commune si ≠ 0 |
 | skill_lvup_limit (0xc3) | 0 : bonus génériques d'objets par famille (FUN_0070d070) |
-| target (0xc7) | animation : 1, 4, 31 sur soi → mouvement 0x5a ; sinon 0x5d (soi) / 0x5b (bénéfique). Zone : serveur |
+| target (0xc7) | animation : 1, 4, 31 sur soi → mouvement 0x5a ; sinon 0x5d (soi) / 0x5b (bénéfique). Zone : serveur. Valeurs des soins et bénédictions et lecture du serveur : `summon_protocol.md` §21 |
 | effect_type (0xc9) | formules §8, choix souris, menace (501–503, 505–507, 511, 512 « soin ») |
 | skill_enchant_link_id (0xcb) | compétence liée : sa formule est ajoutée avec `vN = v1N × niveau + v2N` |
 | state_id (0xcf) | état posé ; d'autres états viennent des variables selon effect_type (§8.4) |
@@ -726,3 +728,14 @@ Validation (MariaDB de test isolée) : 1003 niveau 3 → défense 44 → 53 ; 10
 extinction par la même demande ; 51012 niveau 2 → 120 → 144 avec une épée seulement ; 2032 tirée avec l'épée, refusée sans. Tests unitaires :
 conversions, masques, armes simples / doubles / bouclier, profil, montée de niveau, entretien, groupe, 408.
 **Non vérifié : client graphique d'origine.**
+
+## 18. Soins et bénédictions alliés (2026-12-13)
+
+Constats et choix dans `summon_protocol.md` §21 : choix de la cible par le client (FUN_006c6f40), champ `target`, bénéficiaires
+selon `uf_*` et `tf_*`, zones 302 / 521 / 51, maître (101, 102), 509 des soins non joués.
+
+| Élément | Choix |
+|---|---|
+| Joueur | ses soins et bénédictions atteignent aussi les créatures (`tf_summon`), et les zones (302, effet 301 ou 501 en `target` 51) sont ouvertes : dans les arbres de métier, 38 bénédictions (19 avant) et 8 soins (7) |
+| Étapes | bénédictions : 301, 401, 411, 501 ; soins : 301, 401, 411. Un soin n'est joué par le client qu'en 401 à une cible ou en 411 : sinon 509 avec le montant (§3.4) |
+| Total | **420** compétences actives prises en charge au niveau 1 dans toute la table (321 avant) : 125 bénédictions, 20 soins |
